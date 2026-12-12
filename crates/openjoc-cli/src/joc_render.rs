@@ -1269,7 +1269,10 @@ impl JocSpeakerRenderer {
     /// legacy carrier stream. Other layouts, explicit sidecar controls, and
     /// the stereo compatibility path keep the general spatial bridge.
     fn flat7_point_applies(&self, frame: &DecodedPayloadFrame) -> bool {
-        frame.uses_flat7_qmf()
+        // Once an AU has entered the aligned timeline, keep its clock.
+        self.base_coordinates.is_none()
+            && self.pending_frames.is_empty()
+            && frame.uses_flat7_qmf()
             && !frame.uses_i0_compatibility_stereo()
             && self.assembler.is_some()
             && flat7_point_plan(&self.layout).is_some()

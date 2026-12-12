@@ -1,6 +1,6 @@
 // pattern: Functional Core
 
-use crate::OamdError;
+use crate::{ContentDescription, OamdElement, OamdError, OamdPayload, ObjectUpdate};
 use openjoc_bitio::{BitRead, BitReader};
 
 const SAMPLE_OFFSETS: [u16; 4] = [8, 16, 18, 24];
@@ -26,6 +26,117 @@ pub struct TimedMetadataBlock {
     pub start_sample: u16,
     pub frame_offset: u64,
     pub ramp_duration: u16,
+}
+
+/// The single resolved update carried over from the preceding access unit.
+/// A discontinuity starts with no history. At EOS any remaining update lies
+/// outside the decoded audio and is discarded with the state.
+#[derive(Clone, Debug, Default)]
+pub struct EmdfTimingState {
+    pending: Option<PendingUpdate>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingUpdate {
+    next_sequence: u16,
+    timing: MetadataBlockTiming,
+    objects: Vec<ObjectUpdate>,
+}
+
+impl EmdfTimingState {
+    /// Project the observed offset-bearing object element onto the current AU.
+    /// TS 102 366 H.2.2.3.2 locates the payload's first applicable sample.
+    /// TS 103 420 §5.3.2 locates each update relative to that origin.
+    /// The caller commits the returned state only after accepting the frame.
+    pub fn align(
+        &self,
+        payload: &mut OamdPayload,
+        sample_offset: Option<u16>,
+        sequence_count: u16,
+    ) -> Result<Self, OamdError> {
+        const FRAME: u16 = 1536;
+        let prior = self
+            .pending
+            .as_ref()
+            .filter(|p| p.next_sequence == sequence_count);
+        let Some(offset) = sample_offset else {
+            return if prior.is_some() {
+                Err(OamdError::UnsupportedEmdfTiming)
+            } else {
+                Ok(Self::default())
+            };
+        };
+
+        // An object update already includes all resolved reuse decisions.
+        // Only the observed single-element layout has no other timed elements
+        // (e.g. trim or divergence) that would also need to move with it.
+        let [element] = payload.elements.as_mut_slice() else {
+            return Err(OamdError::UnsupportedEmdfTiming);
+        };
+        let OamdElement::Objects(objects) = &mut element.element else {
+            return Err(OamdError::UnsupportedEmdfTiming);
+        };
+        let blocks = &mut objects.timing.blocks;
+        if sequence_count > 1023
+            || offset != 1312
+            || payload.prefix.syntax_version != 0
+            || payload.prefix.object_count != 16
+            || !matches!(
+                payload.prefix.content,
+                ContentDescription::DynamicOnly { lfe_present: true }
+            )
+            || payload.prefix.alternate_object_data_present
+            || objects.objects.len() != 16
+            || objects
+                .objects
+                .iter()
+                .any(|updates| updates.len() != blocks.len())
+        {
+            return Err(OamdError::UnsupportedEmdfTiming);
+        }
+
+        // The initial pair straddles a frame boundary. Following AUs each
+        // supply one update for the next frame. Never wrap it into this AU.
+        let boundary = FRAME - offset;
+        let late = match blocks.as_slice() {
+            [late] => *late,
+            [early, late] if prior.is_none() && early.start_sample < boundary => *late,
+            _ => return Err(OamdError::UnsupportedEmdfTiming),
+        };
+        if !(boundary..FRAME).contains(&late.start_sample) {
+            return Err(OamdError::UnsupportedEmdfTiming);
+        }
+        blocks.pop();
+        let mut next_objects = Vec::with_capacity(objects.objects.len());
+        for lane in &mut objects.objects {
+            next_objects.push(lane.pop().ok_or(OamdError::UnsupportedEmdfTiming)?);
+        }
+        if let Some(prev) = prior {
+            blocks.push(prev.timing);
+            for (lane, update) in objects.objects.iter_mut().zip(&prev.objects) {
+                lane.push(update.clone());
+            }
+        } else if let Some(first) = blocks.first_mut() {
+            first.start_sample += offset;
+        }
+        if let Some(first) = blocks.first() {
+            objects.timing.sample_offset = first.start_sample % 32;
+        }
+        Ok(Self {
+            pending: Some(PendingUpdate {
+                next_sequence: if sequence_count == 1023 {
+                    1
+                } else {
+                    sequence_count + 1
+                },
+                timing: MetadataBlockTiming {
+                    start_sample: late.start_sample - boundary,
+                    ramp_duration: late.ramp_duration,
+                },
+                objects: next_objects,
+            }),
+        })
+    }
 }
 
 /// Cross-frame timing state mandated by clause 5.3.2.

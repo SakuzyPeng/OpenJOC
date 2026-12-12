@@ -600,6 +600,88 @@ fn strict_and_vendor_profiles_preserve_the_logic_interoperability_boundary() {
     assert_eq!(compatible.joc.data, [2]);
 }
 
+fn observed_offset_container() -> EmdfContainer {
+    let mut bits = Bits::default();
+    bits.push(0, 5); // version and key ID
+    for id in [OAMD_PAYLOAD_ID, JOC_PAYLOAD_ID] {
+        bits.push(id, 5);
+        bits.push(u64::from(id == OAMD_PAYLOAD_ID), 1);
+        if id == OAMD_PAYLOAD_ID {
+            bits.push(1312, 11);
+            bits.push(0, 1); // reserved
+        }
+        bits.push(0, 1); // no duration
+        bits.push(1, 1); // group ID present
+        bits.variable(&[(0, false)], 2);
+        bits.push(0, 2); // no codec data, retain unknown
+        if id == JOC_PAYLOAD_ID {
+            bits.push(1, 1); // frame aligned
+            bits.push(0, 2); // duplicate controls
+        }
+        bits.push(0, 7); // priority and processing
+        bits.variable(&[(1, false)], 8);
+        bits.push(id, 8); // synthetic payload
+    }
+    bits.push(0, 5); // end of payloads
+    bits.push(1, 2); // one primary protection byte
+    bits.push(0, 2);
+    bits.push(0, 8);
+    parse_emdf_sync(&wrap_sync(&bits.bytes()))
+        .unwrap()
+        .container
+}
+
+#[test]
+fn explicit_oamd_offset_preserves_raw_fields_and_strict_deviations() {
+    let container = observed_offset_container();
+    let strict =
+        validate_joc_profile_for(&container, JocValidationProfile::EtsiStrict).unwrap_err();
+    assert_eq!(strict.deviations.len(), 6);
+    let accepted =
+        validate_joc_profile_for(&container, JocValidationProfile::ObservedVendorCompat).unwrap();
+    assert_eq!(accepted.status, JocValidationStatus::AcceptedWithDeviation);
+    assert_eq!(accepted.deviations, strict.deviations);
+    assert_eq!(accepted.oamd.config.sample_offset, Some(1312));
+    assert_eq!(accepted.oamd.config.payload_frame_aligned, None);
+    assert_eq!(accepted.oamd.config.create_duplicate, None);
+    assert_eq!(accepted.oamd.config.remove_duplicate, None);
+    assert_eq!(accepted.joc.config.payload_frame_aligned, Some(true));
+}
+
+#[test]
+fn explicit_oamd_offset_requires_the_observed_pair() {
+    let container = observed_offset_container();
+    let reject = |change: fn(&mut EmdfContainer)| {
+        let mut other = container.clone();
+        change(&mut other);
+        assert!(
+            validate_joc_profile_for(&other, JocValidationProfile::ObservedVendorCompat).is_err(),
+            "unexpectedly accepted {other:?}"
+        );
+    };
+    reject(|c| c.payloads[0].config.sample_offset = Some(1311));
+    reject(|c| c.payloads[0].config.duration = Some(1));
+    reject(|c| c.payloads[0].config.payload_frame_aligned = Some(false));
+    reject(|c| c.payloads[0].config.priority = None);
+    reject(|c| c.payloads[0].config.processing_allowed = Some(1));
+    reject(|c| c.payloads[0].config.codec_data_present = true);
+    reject(|c| c.payloads[1].config.codec_data_present = true);
+    reject(|c| c.payloads[1].config.sample_offset = Some(1312));
+    reject(|c| c.payloads[1].config.create_duplicate = Some(true));
+    reject(|c| c.payloads[1].config.group_id = Some(1));
+    reject(|c| {
+        for payload in &mut c.payloads {
+            payload.config.group_id = Some(1);
+        }
+    });
+    reject(|c| c.payloads.push(c.payloads[0].clone()));
+    reject(|c| {
+        let mut extra = c.payloads[1].clone();
+        extra.id = 1;
+        c.payloads.push(extra);
+    });
+}
+
 #[test]
 fn validation_profiles_emit_stable_canonical_names() {
     assert_eq!(JocValidationProfile::EtsiStrict.as_str(), "ETSI_STRICT");

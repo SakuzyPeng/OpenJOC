@@ -96,6 +96,26 @@ pub fn inspect_complete_access_unit(
     if classification == JocClassification::ConfirmedJoc {
         let payload = joc_payload.ok_or_else(|| "missing admitted JOC metadata".to_owned())?;
         let joc = openjoc_joc::parse_joc_payload(payload).map_err(|error| error.to_string())?;
+        if let Some(metadata) = &accepted_metadata {
+            if let Some(offset) = metadata.oamd_sample_offset() {
+                if !joc
+                    .header
+                    .supports_offset_oamd(unit.sample_rate, usize::from(unit.samples))
+                {
+                    return Err(openjoc_oamd::OamdError::UnsupportedEmdfTiming.to_string());
+                }
+                let mut oamd = openjoc_oamd::parse_oamd_payload_with_profile(
+                    &metadata.oamd,
+                    openjoc_oamd::OamdDecoderConfig::default(),
+                    openjoc_oamd::OamdParseProfile::ObservedVendorCompat,
+                    openjoc_oamd::OAMD_PAYLOAD_ID,
+                )
+                .map_err(|error| error.to_string())?;
+                openjoc_oamd::EmdfTimingState::default()
+                    .align(&mut oamd, Some(offset), joc.sequence_count)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
         validate_joc_access_unit_decoder_contract(
             bytes,
             &frames,

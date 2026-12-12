@@ -1,8 +1,8 @@
 use openjoc_oamd::{
-    ContentDescription, Gain, NUM_TRIM_CONFIGS, OamdContentPrefix, OamdDecoderConfig, OamdElement,
-    OamdError, OamdParseProfile, ObjectBasicInfo, ObjectClass, ObjectRenderInfo, OpaqueBits,
-    parse_oamd_payload, parse_oamd_payload_with_config, parse_oamd_payload_with_profile,
-    trace_oamd_payload,
+    ContentDescription, EmdfTimingState, Gain, NUM_TRIM_CONFIGS, OamdContentPrefix,
+    OamdDecoderConfig, OamdElement, OamdError, OamdParseProfile, ObjectBasicInfo, ObjectClass,
+    ObjectRenderInfo, OpaqueBits, parse_oamd_payload, parse_oamd_payload_with_config,
+    parse_oamd_payload_with_profile, trace_oamd_payload,
 };
 use std::num::NonZeroU8;
 
@@ -516,4 +516,170 @@ fn vendor_opaque_retention_requires_payload_id_eleven() {
 #[test]
 fn basic_default_is_not_accidentally_a_finite_gain() {
     assert_eq!(ObjectBasicInfo::DEFAULT.gain, Gain::NegativeInfinity);
+}
+
+/// One LFE and fifteen dynamic objects with two updates per object.
+fn repeated_screen_fixture(screen_mask: u8) -> (Vec<bool>, usize) {
+    let mut body = vec![false]; // discard unknown
+    push(&mut body, 0, 2); // sample offset
+    push(&mut body, 1, 3); // two blocks
+    push(&mut body, 0, 6);
+    push(&mut body, 3, 2); // explicit ramp
+    push(&mut body, 0, 1);
+    push(&mut body, 523, 11);
+    push(&mut body, 16, 6);
+    push(&mut body, 2, 2); // 1536 samples
+    push(&mut body, 1, 1); // reserved data absent
+    push(&mut body, 0b00010, 5); // active LFE, unity gain, default priority
+    push(&mut body, 0b0100, 4); // active LFE, basic reuse
+    let mut last_update = 0;
+    for x in [0, 62, 30].into_iter().chain([0; 12]) {
+        push(&mut body, 0b0111, 4); // active, previous gain, default priority
+        push(&mut body, x, 6);
+        push(&mut body, 0, 6);
+        push(&mut body, 1, 1); // positive z
+        push(&mut body, 0, 4);
+        push(&mut body, 0, 1); // inside room
+        push(&mut body, 0, 3); // no zones excluded
+        push(&mut body, 1, 1); // elevation enabled
+        push(&mut body, 0, 5); // zero size, room reference, no snap or extra data
+        last_update = body.len();
+        push(&mut body, 0b01011, 5); // active, basic reuse, mixed render
+        push(&mut body, u64::from(screen_mask), 4);
+        push(&mut body, 0, 3); // room reference, no snap or extra data
+    }
+
+    let mut bits = Vec::new();
+    push(&mut bits, 0, 2); // version
+    push(&mut bits, 15, 5); // 16 slots
+    push(&mut bits, 0b110, 3); // dynamic only, LFE present, no alternate data
+    push(&mut bits, 1, 4); // one element
+    push(&mut bits, 1, 4); // object element
+    let bytes = body.len().div_ceil(8);
+    let size_code = u64::try_from(bytes - 1).unwrap();
+    push(&mut bits, (size_code >> 4) - 1, 4);
+    push(&mut bits, 1, 1); // variable_bits_max continuation
+    push(&mut bits, size_code & 15, 4);
+    push(&mut bits, 0, 1);
+    last_update += bits.len();
+    body.resize(bytes * 8, false);
+    bits.extend(body);
+    (bits, last_update)
+}
+
+#[test]
+fn vendor_profile_recovers_only_repeated_legacy_screen_updates() {
+    let config = OamdDecoderConfig::default();
+    let vendor = |bytes: &[u8]| {
+        parse_oamd_payload_with_profile(bytes, config, OamdParseProfile::ObservedVendorCompat, 11)
+    };
+    let current = pack(repeated_screen_fixture(0b0001).0);
+    let expected = parse_oamd_payload(&current).unwrap();
+    assert_eq!(vendor(&current).unwrap(), expected);
+
+    let legacy = pack(repeated_screen_fixture(0b1000).0);
+    assert_eq!(
+        parse_oamd_payload(&legacy),
+        Err(OamdError::ReservedSizeIndex)
+    );
+    assert_eq!(vendor(&legacy).unwrap(), expected);
+    assert_eq!(
+        parse_oamd_payload_with_profile(
+            &legacy,
+            config,
+            OamdParseProfile::ObservedVendorCompat,
+            14
+        ),
+        Err(OamdError::VendorProfilePayloadId { payload_id: 14 }),
+    );
+    assert!(vendor(&legacy[..legacy.len() - 1]).is_err());
+}
+
+#[test]
+fn legacy_screen_retry_preserves_the_original_failure_on_near_misses() {
+    let (bits, last) = repeated_screen_fixture(0b1000);
+    let reject = |bytes: &[u8]| {
+        assert_eq!(
+            parse_oamd_payload_with_profile(
+                bytes,
+                OamdDecoderConfig::default(),
+                OamdParseProfile::ObservedVendorCompat,
+                11
+            ),
+            Err(OamdError::ReservedSizeIndex),
+        );
+    };
+    // Wrong version, basic status, mask, snap, extra data or element padding.
+    for at in [1, last + 1, last + 5, last + 10, last + 11, last + 12] {
+        let mut changed = bits.clone();
+        changed[at] = !changed[at];
+        reject(&pack(changed));
+    }
+    let mut reserved = bits.clone();
+    reserved[last - 5..last - 3].fill(true); // true size index 3 in the last full update
+    reject(&pack(reserved));
+    let mut extra = pack(bits);
+    extra.push(0); // a full extra zero byte exceeds alignment padding
+    reject(&extra);
+}
+
+#[test]
+fn explicit_offset_carries_resolved_updates_once_across_a_sequence_wrap() {
+    let mut first = parse_oamd_payload(&pack(repeated_screen_fixture(0b0001).0)).unwrap();
+    let mut later = first.clone();
+    let OamdElement::Objects(element) = &mut later.elements[0].element else {
+        unreachable!()
+    };
+    element.timing.blocks.remove(0);
+    element.timing.blocks[0].start_sample = 523;
+    element.timing.sample_offset = 11;
+    for lane in &mut element.objects {
+        lane.remove(0);
+        lane[0].render.channel_lock = true;
+    }
+
+    let check = |payload: &openjoc_oamd::OamdPayload, start, ramp, locked| {
+        let OamdElement::Objects(element) = &payload.elements[0].element else {
+            unreachable!()
+        };
+        assert_eq!(
+            element.timing.blocks,
+            [openjoc_oamd::MetadataBlockTiming {
+                start_sample: start,
+                ramp_duration: ramp,
+            }]
+        );
+        assert!(
+            element
+                .objects
+                .iter()
+                .all(|lane| lane.len() == 1 && lane[0].render.channel_lock == locked)
+        );
+    };
+    let offset = Some(1312);
+    let state = EmdfTimingState::default()
+        .align(&mut first, offset, 1022)
+        .unwrap();
+    check(&first, 1312, 523, false);
+    let mut second = later.clone();
+    let state = state.align(&mut second, offset, 1023).unwrap();
+    check(&second, 288, 1536, false);
+
+    // Reject a mid-stream timing change without losing the pending update.
+    assert!(state.align(&mut later.clone(), None, 1).is_err());
+    assert!(state.align(&mut later.clone(), Some(1311), 1).is_err());
+    let mut third = later.clone();
+    let _next = state.align(&mut third, offset, 1).unwrap();
+    check(&third, 299, 1536, true);
+
+    // A splice, a seek, or a sequence gap must not leak the old object grid.
+    for sequence in [0, 2] {
+        let mut fresh = later.clone();
+        let _next = state.align(&mut fresh, offset, sequence).unwrap();
+        let OamdElement::Objects(element) = &fresh.elements[0].element else {
+            unreachable!()
+        };
+        assert!(element.timing.blocks.is_empty());
+        assert!(element.objects.iter().all(Vec::is_empty));
+    }
 }

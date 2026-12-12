@@ -81,6 +81,10 @@
 
 ### Fixed
 
+- AUTO and observed-vendor decoding now handle the legacy Flat 7.1
+  presentation with a 1,312-sample OAMD offset and a repeated screen
+  update. Updates crossing the AU boundary follow the audio clock into
+  the next frame. Strict validation retains its original checks.
 - The decoder, `inspect`, `census` and `diagnose-oamd` now recognize an EMDF
   container split across consecutive audio-block `skipfld` fields in one
   syncframe. Every field except the last must fill the 511-byte limit, and

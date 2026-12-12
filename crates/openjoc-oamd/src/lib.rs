@@ -44,8 +44,8 @@ pub use position::{
     interpolate_screen_position, project_room_position,
 };
 pub use timing::{
-    MetadataBlockTiming, MetadataTimelineState, MetadataTiming, TimedMetadataBlock,
-    parse_metadata_timing,
+    EmdfTimingState, MetadataBlockTiming, MetadataTimelineState, MetadataTiming,
+    TimedMetadataBlock, parse_metadata_timing,
 };
 pub use trim::{
     GlobalTrim, TrimConfiguration, TrimControls, TrimElement, WarpMode, decode_trim_centre,
@@ -67,6 +67,8 @@ pub enum OamdError {
     ReservedSampleOffsetCode,
     /// Adding the normative 1,536-sample codec-frame size overflowed.
     FrameOffsetOverflow,
+    /// Offset-bearing object metadata cannot be scheduled within the supported window.
+    UnsupportedEmdfTiming,
     /// A conditionally required gain codeword was absent.
     MissingGainBits,
     /// A conditionally required priority codeword was absent.
@@ -134,6 +136,9 @@ impl fmt::Display for OamdError {
             }
             Self::ReservedSampleOffsetCode => {
                 formatter.write_str("reserved OAMD sample offset code 3")
+            }
+            Self::UnsupportedEmdfTiming => {
+                formatter.write_str("unsupported EMDF object metadata timing or layout")
             }
             Self::FrameOffsetOverflow => formatter.write_str("OAMD frame offset overflow"),
             Self::MissingGainBits => formatter.write_str("missing OAMD object gain bits"),

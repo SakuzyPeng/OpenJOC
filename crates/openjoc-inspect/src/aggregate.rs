@@ -8,7 +8,7 @@ use crate::model::{
 };
 use openjoc_eac3::{self as eac3, StreamType, SyncframeIndexEntry, programme_layout_name};
 use openjoc_emdf::{CarrierClassification, EmdfContainer, JocValidationProfile};
-use openjoc_oamd::{OamdElement, ObjectUpdate};
+use openjoc_oamd::{EmdfTimingState, OamdElement, OamdPayload, ObjectUpdate};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_VARIANTS: usize = 256;
@@ -26,7 +26,8 @@ pub struct InspectionAccumulator {
     validation_au: [Option<u64>; 2],
     validation_failed_au: [Option<u64>; 2],
     deviation_seen: BTreeSet<(usize, u64, String, String, String)>,
-    pending_objects: Vec<(openjoc_oamd::ObjectElement, Vec<openjoc_oamd::ObjectClass>)>,
+    pending_objects: Vec<(OamdPayload, Option<u16>)>,
+    emdf_timing: EmdfTimingState,
 }
 
 struct SceneEvent {
@@ -130,7 +131,7 @@ impl InspectionAccumulator {
                     "Distinct summary variants are capped at 256; diagnostic examples at 64.".into(),
                 ], ..Diagnostics::default() }, access_units: Vec::new(),
             }, latest_au: None, options, previous_objects: BTreeMap::new(), previous_metadata_sample: None,
-            object_stats: BTreeMap::new(), offset: 0, pending_objects: Vec::new(),
+            object_stats: BTreeMap::new(), offset: 0, pending_objects: Vec::new(), emdf_timing: EmdfTimingState::default(),
             validation_au: [None;2], validation_failed_au: [None;2], deviation_seen: BTreeSet::new(), future_events: BTreeMap::new(),
         }
     }
@@ -371,10 +372,11 @@ impl InspectionAccumulator {
             detail.lfe_ownership = Some(observation.lfe_ownership);
             detail.programme_layout = Some(observation.layout);
         }
-        self.objects(
+        let timing_valid = self.objects(
             start_sample,
             timestamp,
             frames.first().map_or(48000, |f| f.header.sample_rate),
+            parsed_header.as_ref(),
         );
         if addbsi {
             self.report.joc.addbsi_signaled_aus += 1;
@@ -398,13 +400,19 @@ impl InspectionAccumulator {
                     detail.joc_owner = frames
                         .get(parsed.carrier_frame)
                         .map(|entry| owner(entry.header));
-                    if let Some((index, count)) = parsed_header {
+                    if let Some((header, _)) = parsed_header {
                         self.report.validation.decoder_checked_aus += 1;
                         match eac3::validate_joc_access_unit_decoder_contract(
-                            bytes, frames, unit, index, count,
+                            bytes,
+                            frames,
+                            unit,
+                            header.downmix_index,
+                            header.channel_count,
                         ) {
                             Ok(()) => {
-                                if self.validation_failed_au == [Some(au), Some(au)] {
+                                if !timing_valid
+                                    || self.validation_failed_au == [Some(au), Some(au)]
+                                {
                                     self.report.validation.decoder_admissible = Some(false);
                                 } else {
                                     self.report.validation.decoder_admitted_aus += 1;
@@ -612,7 +620,7 @@ impl InspectionAccumulator {
         location: &str,
         seen: &mut BTreeSet<u64>,
         detail: &mut AuDetail,
-        header: &mut Option<(u8, u8)>,
+        header: &mut Option<(openjoc_joc::JocHeader, u16)>,
         sample: u64,
         seconds: f64,
         rate: u32,
@@ -677,7 +685,7 @@ impl InspectionAccumulator {
         owner: &str,
         seen: &mut BTreeSet<u64>,
         detail: &mut AuDetail,
-        header: &mut Option<(u8, u8)>,
+        header: &mut Option<(openjoc_joc::JocHeader, u16)>,
         _sample: u64,
         _seconds: f64,
         _rate: u32,
@@ -766,7 +774,7 @@ impl InspectionAccumulator {
                         );
                         unique(&mut detail.profile_indices, joc.header.downmix_index);
                         unique(&mut detail.object_counts, joc.header.object_count);
-                        *header = Some((joc.header.downmix_index, joc.header.channel_count));
+                        *header = Some((joc.header, joc.sequence_count));
                     }
                     Err(error) => {
                         if let openjoc_joc::JocParseError::ReservedDownmix { index } = error {
@@ -811,17 +819,7 @@ impl InspectionAccumulator {
                             }
                         }
 
-                        for element in payload.elements {
-                            match element.element {
-                                OamdElement::Objects(objects) => self
-                                    .pending_objects
-                                    .push((objects, payload.object_classes.clone())),
-                                OamdElement::OpaqueObservedKnownElement(_) => {
-                                    self.report.scene.opaque_trim_present = true;
-                                }
-                                _ => {}
-                            }
-                        }
+                        self.pending_objects.push((payload, p.config.sample_offset));
                     }
                     Err(error) => self.issue("MALFORMED_OAMD_METADATA", error.to_string()),
                 }
@@ -895,44 +893,75 @@ impl InspectionAccumulator {
         }
     }
 
-    fn objects(&mut self, sample: u64, seconds: f64, rate: u32) {
+    fn objects(
+        &mut self,
+        sample: u64,
+        seconds: f64,
+        rate: u32,
+        joc: Option<&(openjoc_joc::JocHeader, u16)>,
+    ) -> bool {
+        let mut valid = true;
         let au = self.next_au_index();
         let pending = std::mem::take(&mut self.pending_objects);
-        if pending.is_empty() {
-            return;
-        }
-        self.report.scene.object_metadata_present = true;
-        self.report
-            .scene
-            .dynamic_metadata_detected
-            .get_or_insert(false);
-
-        for (objects, classes) in pending {
-            for (index, updates) in objects.objects.into_iter().enumerate() {
-                for (block, update) in updates.into_iter().enumerate() {
-                    let offset = objects
-                        .timing
-                        .blocks
-                        .get(block)
-                        .map_or(0, |v| v.start_sample);
-                    // Keep events beyond the interval for chronological merging with the next AU.
-                    let when = ChangeLocation {
-                        au,
-                        sample: sample + u64::from(offset),
-                        seconds: seconds + f64::from(offset) / f64::from(rate),
-                    };
-                    self.future_events.insert(
-                        (when.sample, index),
-                        SceneEvent {
-                            update,
-                            class: classes.get(index).copied(),
-                            when,
-                        },
-                    );
+        let previous = std::mem::take(&mut self.emdf_timing);
+        for (mut payload, offset) in pending {
+            if let Some((header, sequence)) = joc {
+                let timing = if offset.is_some() && !header.supports_offset_oamd(rate, 1536) {
+                    Err(openjoc_oamd::OamdError::UnsupportedEmdfTiming)
+                } else {
+                    previous.align(&mut payload, offset, *sequence)
+                };
+                match timing {
+                    Ok(next) => self.emdf_timing = next,
+                    Err(error) => {
+                        self.issue("UNSUPPORTED_OAMD_TIMING", error.to_string());
+                        valid = false;
+                        continue;
+                    }
+                }
+            }
+            for element in payload.elements {
+                let objects = match element.element {
+                    OamdElement::Objects(objects) => objects,
+                    OamdElement::OpaqueObservedKnownElement(_) => {
+                        self.report.scene.opaque_trim_present = true;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                self.report.scene.object_metadata_present = true;
+                self.report
+                    .scene
+                    .dynamic_metadata_detected
+                    .get_or_insert(false);
+                let classes = &payload.object_classes;
+                for (index, updates) in objects.objects.into_iter().enumerate() {
+                    for (block, update) in updates.into_iter().enumerate() {
+                        let offset = objects
+                            .timing
+                            .blocks
+                            .get(block)
+                            .map_or(0, |v| v.start_sample);
+                        // Keep events beyond the interval for chronological merging with the next AU.
+                        let when = ChangeLocation {
+                            au,
+                            sample: sample + u64::from(offset),
+                            seconds: seconds + f64::from(offset) / f64::from(rate),
+                        };
+                        self.future_events.insert(
+                            (when.sample, index),
+                            SceneEvent {
+                                update,
+                                class: classes.get(index).copied(),
+                                when,
+                            },
+                        );
+                    }
                 }
             }
         }
         self.flush_events(sample + 1536);
+        valid
     }
 
     fn flush_events(&mut self, before: u64) {

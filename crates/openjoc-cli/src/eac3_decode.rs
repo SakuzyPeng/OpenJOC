@@ -12,8 +12,8 @@ use openjoc_eac3::{
 use openjoc_emdf::{JocValidationProfile, OAMD_PAYLOAD_ID};
 use openjoc_joc::{JocParseError, ReconstructionBasis, parse_joc_payload};
 use openjoc_oamd::{
-    OamdDecoderConfig, OamdError, OamdParseProfile, OamdPayload, ObjectAnchor, ParsedOamdProof,
-    parse_oamd_payload_with_config, parse_oamd_payload_with_profile,
+    EmdfTimingState, OamdDecoderConfig, OamdError, OamdParseProfile, OamdPayload, ObjectAnchor,
+    ParsedOamdProof, parse_oamd_payload_with_config, parse_oamd_payload_with_profile,
 };
 use openjoc_scene::{
     BindingCodecProfile, DecodedJocBindingFacts, DecodedJocBindingProfile, DecodedPayloadFrame,
@@ -563,7 +563,7 @@ where
         let frame_lfe = base_lfe.map(|lfe| &lfe.channels[0][sample_offset..end]);
         let frame_number =
             u64::try_from(unit_index).map_err(|_| DecodeEac3Error::FrameIndexOverflow)?;
-        decoder.decode_frame_with_profile_and_binding_profile(
+        let frame = decoder.decode_frame_with_emdf_timing(
             JocFrameInput {
                 sample_rate: unit.sample_rate,
                 downmix_pcm: &frame_pcm,
@@ -574,8 +574,11 @@ where
             },
             oamd_profile,
             binding_profile,
-            |frame| sink(unit_index, &metadata, frame),
+            None,
+            None,
+            metadata.oamd_sample_offset(),
         )?;
+        sink(unit_index, &metadata, &frame)?;
         sample_offset = end;
     }
     Ok(finish(decoder)?)
@@ -795,6 +798,7 @@ pub(crate) fn preflight_adm_reader<R: Read>(
     let mut max_frame_samples = 0_usize;
     let mut max_au_bytes = 0_usize;
     let mut metadata_timeline = Vec::new();
+    let mut emdf_timing = EmdfTimingState::default();
     let mut binding_admitted = true;
     let mut binding_profile = None;
     let mut binding_reason = None;
@@ -839,8 +843,11 @@ pub(crate) fn preflight_adm_reader<R: Read>(
             unit_index,
             validation_profile,
         )?;
-        let oamd_profile =
-            resolve_profile_for_oamd(&metadata.oamd, config.oamd, validation_profile)?;
+        let oamd_profile = if metadata.oamd_sample_offset().is_some() {
+            OamdParseProfile::ObservedVendorCompat
+        } else {
+            resolve_profile_for_oamd(&metadata.oamd, config.oamd, validation_profile)?
+        };
         let selected_profile = if joc_profile == JocValidationProfile::ObservedVendorCompat
             || oamd_profile == OamdParseProfile::ObservedVendorCompat
         {
@@ -848,7 +855,8 @@ pub(crate) fn preflight_adm_reader<R: Read>(
         } else {
             JocValidationProfile::EtsiStrict
         };
-        let parsed_oamd = parse_oamd_for_profile(&metadata.oamd, config.oamd, selected_profile)?;
+        let mut parsed_oamd =
+            parse_oamd_for_profile(&metadata.oamd, config.oamd, selected_profile)?;
         validate_complexity_index(metadata.complexity_index, parsed_oamd.prefix.object_count)?;
         let parsed_joc = parse_joc_payload(&metadata.joc)?;
         let rows = usize::from(parsed_joc.header.object_count);
@@ -905,6 +913,18 @@ pub(crate) fn preflight_adm_reader<R: Read>(
             }
         }
 
+        if metadata.oamd_sample_offset().is_some()
+            && !parsed_joc
+                .header
+                .supports_offset_oamd(metadata.sample_rate, usize::from(metadata.samples))
+        {
+            return Err(OamdError::UnsupportedEmdfTiming.into());
+        }
+        emdf_timing = emdf_timing.align(
+            &mut parsed_oamd,
+            metadata.oamd_sample_offset(),
+            parsed_joc.sequence_count,
+        )?;
         let frame_metadata =
             metadata_updates_for_frame(&parsed_oamd, frame_offset, config.reference_screen)
                 .map_err(PayloadDecodeError::from)?;
@@ -1109,8 +1129,11 @@ where
             unit_index,
             validation_profile,
         )?;
-        let oamd_profile =
-            resolve_profile_for_oamd(&metadata.oamd, config.oamd, validation_profile)?;
+        let oamd_profile = if metadata.oamd_sample_offset().is_some() {
+            OamdParseProfile::ObservedVendorCompat
+        } else {
+            resolve_profile_for_oamd(&metadata.oamd, config.oamd, validation_profile)?
+        };
         let selected_profile = if joc_profile == JocValidationProfile::ObservedVendorCompat
             || oamd_profile == OamdParseProfile::ObservedVendorCompat
         {
@@ -1132,7 +1155,7 @@ where
         }
         let frame_number =
             u64::try_from(unit_index).map_err(|_| DecodeEac3Error::FrameIndexOverflow)?;
-        decoder.decode_frame_with_profile_and_binding_profile(
+        let frame = decoder.decode_frame_with_emdf_timing(
             JocFrameInput {
                 sample_rate: access_unit.unit.sample_rate,
                 downmix_pcm: &pcm.channels,
@@ -1143,8 +1166,11 @@ where
             },
             oamd_profile,
             frame_binding_profile,
-            |frame| sink(unit_index, &metadata, frame, &pcm_planes),
+            None,
+            None,
+            metadata.oamd_sample_offset(),
         )?;
+        sink(unit_index, &metadata, &frame, &pcm_planes)?;
         unit_index = unit_index
             .checked_add(1)
             .ok_or(DecodeEac3Error::FrameIndexOverflow)?;
@@ -1268,7 +1294,7 @@ where
                 .as_deref_mut()
                 .map(|timing| &mut timing.joc_reconstruction),
             || {
-                decoder.decode_frame_with_parsed_payloads_to_frame(
+                decoder.decode_frame_with_emdf_timing(
                     JocFrameInput {
                         sample_rate: unit.sample_rate,
                         downmix_pcm: &pcm.channels,
@@ -1283,6 +1309,7 @@ where
                     // JOC parse. Only OAMD's duplicate syntax work is reused.
                     None,
                     Some(oamd_proof),
+                    metadata.oamd_sample_offset(),
                 )
             },
         )?;

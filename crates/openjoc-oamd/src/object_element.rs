@@ -114,6 +114,13 @@ pub struct ObjectElement {
     pub consumed_bits: usize,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RenderMaskSyntax {
+    Current,
+    /// The legacy two-block form repeats every property in the second update.
+    RepeatedScreen,
+}
+
 /// Parses clauses 5.5.5 through 5.5.11 and resolves tables 28 through 31.
 ///
 /// The caller supplies the content-description-derived object classes. Unknown
@@ -127,12 +134,13 @@ pub fn parse_object_element(
     object_classes: &[ObjectClass],
 ) -> Result<ObjectElement, OamdError> {
     let mut reader = BitReader::new(payload);
-    parse_object_element_reader(&mut reader, object_classes)
+    parse_object_element_reader(&mut reader, object_classes, RenderMaskSyntax::Current)
 }
 
 pub(crate) fn parse_object_element_reader(
     reader: &mut BitReader<'_>,
     object_classes: &[ObjectClass],
+    syntax: RenderMaskSyntax,
 ) -> Result<ObjectElement, OamdError> {
     let initial_bits = reader.bits_remaining();
     let timing = parse_metadata_timing_reader(reader)?;
@@ -141,6 +149,9 @@ pub(crate) fn parse_object_element_reader(
     }
 
     let block_count = timing.blocks.len();
+    if syntax == RenderMaskSyntax::RepeatedScreen && block_count != 2 {
+        return Err(OamdError::InvalidPropertyCode);
+    }
     let mut objects: Vec<Vec<ObjectUpdate>> = Vec::with_capacity(object_classes.len());
     for (object_index, class) in object_classes.iter().copied().enumerate() {
         let mut updates = Vec::with_capacity(block_count);
@@ -167,19 +178,33 @@ pub(crate) fn parse_object_element_reader(
             } else {
                 read_u8(reader, 2)?
             };
-            let resolved_render = parse_render_info(reader, render_status, block_index, previous)?;
+            if syntax == RenderMaskSyntax::RepeatedScreen
+                && block_index == 1
+                && (basic_status != 2 || (class == ObjectClass::Dynamic && render_status != 3))
+            {
+                return Err(OamdError::InvalidPropertyCode);
+            }
+            let resolved_render =
+                parse_render_info(reader, render_status, block_index, previous, syntax)?;
             let additional_table_data = if reader.read_bit()? {
                 let byte_count = usize::from(read_u8(reader, 4)?) + 1;
                 Some(read_byte_window(reader, byte_count)?)
             } else {
                 None
             };
-            updates.push(ObjectUpdate {
+            let update = ObjectUpdate {
                 active,
                 basic,
                 render: resolved_render,
                 additional_table_data,
-            });
+            };
+            if syntax == RenderMaskSyntax::RepeatedScreen
+                && (update.additional_table_data.is_some()
+                    || previous.is_some_and(|prior| prior != &update))
+            {
+                return Err(OamdError::InvalidPropertyCode);
+            }
+            updates.push(update);
         }
         objects.push(updates);
     }
@@ -243,6 +268,7 @@ fn parse_render_info(
     status: u8,
     block_index: usize,
     previous: Option<&ObjectUpdate>,
+    syntax: RenderMaskSyntax,
 ) -> Result<ObjectRenderInfo, OamdError> {
     match status {
         0 => Ok(ObjectRenderInfo::DEFAULT),
@@ -253,7 +279,15 @@ fn parse_render_info(
             let mask = if status == 1 {
                 0b1111
             } else {
-                read_u8(bits, 4)?
+                match (syntax, read_u8(bits, 4)?) {
+                    (RenderMaskSyntax::Current, mask) => mask,
+                    // TS 103 420 V1.1.1 §5.5.11 uses bit 3 for screen reference.
+                    // Only this screen-only mixed update is evidenced.
+                    (RenderMaskSyntax::RepeatedScreen, 0b1000) => 0b0001,
+                    (RenderMaskSyntax::RepeatedScreen, _) => {
+                        return Err(OamdError::InvalidPropertyCode);
+                    }
+                }
             };
             let mut render = previous.map_or(ObjectRenderInfo::DEFAULT, |update| {
                 as_current_absolute(update.render)

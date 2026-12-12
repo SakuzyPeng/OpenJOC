@@ -97,11 +97,39 @@ Its manifest expects `ETSI_STRICT=failed` and
 vectors use the same optional manifest fields, so profile outcomes are
 regression assertions without placing proprietary media in the repository.
 
-The observed compatibility allowance is deliberately narrow: payload 11 and
+In the observed Logic profile, payload 11 and
 payload 14 carry `codecdatae=0`; payload 11 carries
 `payload_frame_aligned=0`; payload 11 omits `create_duplicate`,
 `remove_duplicate`, `priority`, and `proc_allowed` where strict validation
-expects zero. No other deviation is admitted by the vendor profile.
+expects zero.
+
+The legacy Flat 7.1 DD+ track of the Dolby *Amaze* demo (PID `0x1101`,
+[Kodi sample 8](https://kodi.wiki/view/Samples#HD/object-based_Audio_Test_Clips))
+uses a second observed configuration. All 1,984 AUs contain the same pair.
+The vendor profile requires exactly IDs 11 and 14, group 0, no duration or
+codec data, retained payloads and zero priority and processing controls.
+ID 14 is frame aligned with both duplicate flags clear. ID 11 has
+`smploffste=1` and `smploffst=1312`. Annex H.2.1.3 omits its frame
+alignment and duplicate fields. The original fields and deviations are
+retained. This allowance is independent of skip-field reassembly.
+
+In AU 0 the initial object element has two updates. For each dynamic
+object the second update uses mask `1000`. The current interpretation
+reaches a reserved size index. TS 103 420 V1.1.1 §5.5.11 and Table 31
+assign bit 3 to screen reference. The compatibility parser retries this
+bounded element only for the observed repeated screen-only updates with
+identical resolved properties, including the LFE's basic reuse. Ordinary
+parsing takes precedence. Neither the general render mask mapping nor the
+reserved size code is relaxed.
+
+For this presentation the outer offset establishes the first applicable
+PCM sample (TS 102 366 H.2.2.3.2). The inner property times are relative
+to that origin (TS 103 420 §5.3.2). At 48 kHz, AU 0 starts updates at
+0 and 512 before the offset, scheduling them at 1,312 in AU 0 and 288
+in AU 1. The subsequent 523-sample updates fall at 299 in the following
+AU. Discontinuities discard pending state and the last update beyond
+programme duration adds no PCM. These are syntax-derived timestamps.
+No external renderer equivalence is claimed.
 
 The E-AC-3 CLI exposes `--trim-config-count N` as an expert override. The
 normal decoder configuration resolves the shared OAMD helper

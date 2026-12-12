@@ -1030,6 +1030,17 @@ pub struct JocMetadataFrame {
     pub joc: Vec<u8>,
 }
 
+impl JocMetadataFrame {
+    /// Outer EMDF time origin of the validated OAMD payload, in PCM samples.
+    pub fn oamd_sample_offset(&self) -> Option<u16> {
+        self.emdf
+            .payloads
+            .iter()
+            .find(|payload| payload.id == OAMD_PAYLOAD_ID)
+            .and_then(|payload| payload.config.sample_offset)
+    }
+}
+
 /// TS 103 420 clause 8.3 type-A extension fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JocAddbsi {

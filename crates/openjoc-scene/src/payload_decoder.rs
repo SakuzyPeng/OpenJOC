@@ -10,8 +10,9 @@ use openjoc_joc::{
     ReconstructionBasis, ReconstructionStageTiming, parse_joc_payload,
 };
 use openjoc_oamd::{
-    OAMD_PAYLOAD_ID, OamdDecoderConfig, OamdError, OamdParseProfile, OamdPayload, ParsedOamdProof,
-    ReferenceScreen, parse_oamd_payload_with_config, parse_oamd_payload_with_profile,
+    EmdfTimingState, OAMD_PAYLOAD_ID, OamdDecoderConfig, OamdError, OamdParseProfile, OamdPayload,
+    ParsedOamdProof, ReferenceScreen, parse_oamd_payload_with_config,
+    parse_oamd_payload_with_profile,
 };
 use std::fmt;
 
@@ -163,6 +164,7 @@ impl From<ProgrammeLayoutError> for PayloadDecodeError {
 pub struct PayloadDecoder {
     config: PayloadDecoderConfig,
     oamd_profile: OamdParseProfile,
+    emdf_timing: EmdfTimingState,
     joc: JocDecoderState,
     splice_tail: Option<ReconstructionBasis>,
     builder: Option<SceneBuilder>,
@@ -183,6 +185,7 @@ impl PayloadDecoder {
         Self {
             config,
             oamd_profile: OamdParseProfile::EtsiStrict,
+            emdf_timing: EmdfTimingState::default(),
             joc: JocDecoderState::new(),
             splice_tail: None,
             builder: None,
@@ -251,7 +254,13 @@ impl PayloadDecoder {
         &mut self,
         input: JocFrameInput<'_>,
     ) -> Result<DecodedPayloadFrame, PayloadDecodeError> {
-        self.decode_frame_inner(input, binding_codec_profile(self.oamd_profile), None, None)
+        self.decode_frame_inner(
+            input,
+            binding_codec_profile(self.oamd_profile),
+            None,
+            None,
+            None,
+        )
     }
 
     fn decode_frame_inner(
@@ -260,6 +269,7 @@ impl PayloadDecoder {
         binding_profile: BindingCodecProfile,
         joc_proof: Option<ParsedJocProof>,
         oamd_proof: Option<ParsedOamdProof>,
+        oamd_sample_offset: Option<u16>,
     ) -> Result<DecodedPayloadFrame, PayloadDecodeError> {
         if input.frame_index != self.next_frame_index {
             return Err(PayloadDecodeError::UnexpectedFrameIndex {
@@ -290,7 +300,7 @@ impl PayloadDecoder {
             OamdParseProfile::EtsiStrict => None,
             OamdParseProfile::ObservedVendorCompat => Some(OAMD_PAYLOAD_ID),
         };
-        let oamd = match oamd_proof.and_then(|proof| {
+        let mut oamd = match oamd_proof.and_then(|proof| {
             proof.into_matching_payload(
                 input.oamd_payload,
                 self.config.oamd,
@@ -315,11 +325,16 @@ impl PayloadDecoder {
         layout.validate_reconstruction_basis(usize::from(joc.header.object_count))?;
 
         let mut next_joc = self.joc.clone();
-        let flat7 = flat7_qmf_frame(
-            &joc,
-            input.sample_rate,
-            input.downmix_pcm.first().map_or(0, Vec::len) as u64,
-        );
+        let frame_samples = input.downmix_pcm.first().map_or(0, Vec::len);
+        let flat7 = flat7_qmf_frame(&joc, input.sample_rate, frame_samples as u64);
+        if oamd_sample_offset.is_some()
+            && (self.oamd_profile != OamdParseProfile::ObservedVendorCompat
+                || !joc
+                    .header
+                    .supports_offset_oamd(input.sample_rate, frame_samples))
+        {
+            return Err(OamdError::UnsupportedEmdfTiming.into());
+        }
         next_joc.set_single_precision_matrix_timing(
             flat7
                 || (self.oamd_profile == OamdParseProfile::ObservedVendorCompat
@@ -330,6 +345,12 @@ impl PayloadDecoder {
         } else {
             next_joc.decode_pcm_frame(&joc, input.downmix_pcm)?
         };
+        let timing = if decoded.state_reset {
+            &EmdfTimingState::default()
+        } else {
+            &self.emdf_timing
+        };
+        let next_timing = timing.align(&mut oamd, oamd_sample_offset, joc.sequence_count)?;
         let binding_facts = DecodedJocBindingFacts::from_programme_layout_with_profile(
             binding_profile,
             usize::from(joc.header.object_count),
@@ -351,7 +372,6 @@ impl PayloadDecoder {
         let mut reconstruction_timing = next_joc.take_reconstruction_timing();
         reconstruction_timing.payload_parsing += payload_parsing;
         self.last_reconstruction_timing = reconstruction_timing;
-        let frame_samples = input.downmix_pcm.first().map_or(0, Vec::len);
         let sample_range_end = self
             .next_sample
             .checked_add(
@@ -397,6 +417,7 @@ impl PayloadDecoder {
         // interval with its own filter history before replacing decoder state.
         self.splice_tail = (decoded.state_reset && joc.sequence_count == 0)
             .then(|| self.joc.flush_reconstruction());
+        self.emdf_timing = next_timing;
         self.joc = next_joc;
         self.sample_rate = Some(input.sample_rate);
         self.next_frame_index = next_frame_index;
@@ -518,10 +539,36 @@ impl PayloadDecoder {
         joc_proof: Option<ParsedJocProof>,
         oamd_proof: Option<ParsedOamdProof>,
     ) -> Result<DecodedPayloadFrame, PayloadDecodeError> {
+        self.decode_frame_with_emdf_timing(
+            input,
+            profile,
+            binding_profile,
+            joc_proof,
+            oamd_proof,
+            None,
+        )
+    }
+
+    /// As above, with the outer sample offset from a validated EMDF carrier.
+    /// Apply it after syntax proof matching so cached parses stay carrier-independent.
+    pub fn decode_frame_with_emdf_timing(
+        &mut self,
+        input: JocFrameInput<'_>,
+        profile: OamdParseProfile,
+        binding_profile: BindingCodecProfile,
+        joc_proof: Option<ParsedJocProof>,
+        oamd_proof: Option<ParsedOamdProof>,
+        oamd_sample_offset: Option<u16>,
+    ) -> Result<DecodedPayloadFrame, PayloadDecodeError> {
         let previous = self.oamd_profile;
         self.oamd_profile = profile;
-        let result =
-            self.decode_frame_with_binding_profile(input, binding_profile, joc_proof, oamd_proof);
+        let result = self.decode_frame_inner(
+            input,
+            binding_profile,
+            joc_proof,
+            oamd_proof,
+            oamd_sample_offset,
+        );
         self.oamd_profile = previous;
         result
     }
@@ -544,16 +591,6 @@ impl PayloadDecoder {
         self.decode_frame_with_profile_and_binding_profile_to_frame(input, profile, binding_profile)
             .map_err(E::from)
             .and_then(|frame| sink(&frame))
-    }
-
-    fn decode_frame_with_binding_profile(
-        &mut self,
-        input: JocFrameInput<'_>,
-        binding_profile: BindingCodecProfile,
-        joc_proof: Option<ParsedJocProof>,
-        oamd_proof: Option<ParsedOamdProof>,
-    ) -> Result<DecodedPayloadFrame, PayloadDecodeError> {
-        self.decode_frame_inner(input, binding_profile, joc_proof, oamd_proof)
     }
 
     /// Takes the old reconstruction tail produced by the last successful

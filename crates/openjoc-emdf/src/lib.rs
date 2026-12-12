@@ -363,9 +363,9 @@ pub struct ValidatedJocProfile<'a> {
 
 /// Validates a parsed EMDF container under one explicit policy.
 ///
-/// ObservedVendorCompat accepts the strict profile plus only the exact Logic
-/// Pro/Dolby signaling deviations currently evidenced by controlled and
-/// external fixtures. It never mutates or synthesizes configuration fields.
+/// ObservedVendorCompat accepts the strict profile, documented producer
+/// deviations and the observed pair with an explicit OAMD sample offset.
+/// It never mutates or synthesizes configuration fields.
 ///
 /// # Errors
 /// Returns complete payload-count and field-level evidence when the selected
@@ -408,6 +408,8 @@ pub fn validate_joc_profile_for(
         JocValidationProfile::EtsiStrict => deviations.is_empty(),
         JocValidationProfile::ObservedVendorCompat => {
             deviations.iter().all(is_allowed_vendor_deviation)
+                || (container.payloads.len() == 2
+                    && is_observed_offset_pair(&oamd.config, &joc.config))
         }
     };
     if !accepted {
@@ -574,6 +576,32 @@ fn option_u16_value(value: Option<u16>) -> JocProfileValue {
 
 fn option_u64_value(value: Option<u64>) -> JocProfileValue {
     value.map_or(JocProfileValue::Absent, JocProfileValue::Unsigned)
+}
+
+// Annex H.2.1.3 omits alignment and duplicate flags when smploffste is set.
+// Admit this combination as a pair so the exception cannot be mixed with
+// other producers' individual deviations.
+fn is_observed_offset_pair(oamd: &EmdfPayloadConfig, joc: &EmdfPayloadConfig) -> bool {
+    const JOC: EmdfPayloadConfig = EmdfPayloadConfig {
+        sample_offset: None,
+        duration: None,
+        group_id: Some(0),
+        codec_data_present: false,
+        discard_unknown_payload: false,
+        payload_frame_aligned: Some(true),
+        create_duplicate: Some(false),
+        remove_duplicate: Some(false),
+        priority: Some(0),
+        processing_allowed: Some(0),
+    };
+    const OAMD: EmdfPayloadConfig = EmdfPayloadConfig {
+        sample_offset: Some(1312),
+        payload_frame_aligned: None,
+        create_duplicate: None,
+        remove_duplicate: None,
+        ..JOC
+    };
+    *oamd == OAMD && *joc == JOC
 }
 
 fn is_allowed_vendor_deviation(deviation: &JocProfileDeviation) -> bool {

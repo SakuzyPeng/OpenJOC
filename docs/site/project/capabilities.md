@@ -42,7 +42,7 @@ For supported carriers, OpenJOC extracts and parses in-band EMDF, decodes the su
 
 | OAMD | Normative metadata prefix and metadata-only timeline | `ADMITTED_WITH_SCOPE` | Normative parser and controlled state tests | Complete vendor trim continuation is unavailable |
 | OAMD | `ETSI_STRICT` profile | `ADMITTED` | Published ETSI validation rules | Observed raw `warp=3` is `ReservedWarpMode` and is rejected |
-| OAMD | `OBSERVED_VENDOR_COMPAT` profile | `PARTIAL` | Explicit observed-signaling acceptance and deviation evidence | Continuation is retained opaquely; no vendor semantic interpretation |
+| OAMD | `OBSERVED_VENDOR_COMPAT` profile | `PARTIAL` | Signaling deviations, synthetic screen-update and cross-frame timing tests | The observed Flat 7.1 presentation supports a 1,312-sample offset and repeated screen-only updates. Vendor trim continuation remains opaque. |
 | Scene | Metadata-only `ObjectScene` | `ADMITTED` | Schema, timeline, assembly and atomicity tests | `ResolvedWithinCarrier` is reserved for the exact decoded-JOC/OAMD profile below; authored identity remains unresolved |
 | Reconstruction | `ReconstructionBasis` rows | `ADMITTED_WITH_SCOPE` | Public JOC output-object contract, deterministic numerical/continuity tests, and sanitized scene vectors | Rows are decoded JOC output-object PCM within the admitted carrier profile; they are never authored-object PCM or source stems |
 | Binding | Decoded JOC PCM ↔ OAMD dynamic metadata | `ADMITTED_WITH_SCOPE` | Sanitized clean-room contract, typed ordinal gate, positive/negative vectors, actual-count scene assembly tests | Exactly 15 JOC objects + no bed + one leading Base LFE + no ISF + 15 dynamic + 16 total; no heuristic or authored identity claim |

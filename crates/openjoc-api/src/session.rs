@@ -697,15 +697,14 @@ impl OpenJocSession {
             classify_binding_codec_profile_for_frame(&metadata, parsed_oamd, profile, oamd_profile);
         #[cfg(not(target_arch = "wasm32"))]
         let reconstruction_start = decode_timing::start(self.decode_timing.enabled);
-        let frame = self
-            .payload_decoder
-            .decode_frame_with_parsed_payloads_to_frame(
-                input,
-                oamd_profile,
-                binding_profile,
-                Some(joc_proof),
-                Some(oamd_proof),
-            )?;
+        let frame = self.payload_decoder.decode_frame_with_emdf_timing(
+            input,
+            oamd_profile,
+            binding_profile,
+            Some(joc_proof),
+            Some(oamd_proof),
+            metadata.oamd_sample_offset(),
+        )?;
         if self.object_positions_enabled {
             self.record_object_positions(&frame);
         }

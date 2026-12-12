@@ -1,10 +1,12 @@
 // pattern: Functional Core
 
 use crate::{
-    ExtendedObjectElement, OamdContentPrefix, OamdError, ObjectAnchor, ObjectClass, ObjectElement,
-    TrimElement, content::parse_oamd_content_prefix_reader,
+    ContentDescription, ExtendedObjectElement, OamdContentPrefix, OamdError, ObjectAnchor,
+    ObjectClass, ObjectElement, TrimElement,
+    content::parse_oamd_content_prefix_reader,
     extended_object::parse_extended_object_element_reader,
-    object_element::parse_object_element_reader, trim::parse_trim_element_reader,
+    object_element::{RenderMaskSyntax, parse_object_element_reader},
+    trim::parse_trim_element_reader,
     variable_bits_max,
 };
 use openjoc_bitio::{BitRead, BitReader};
@@ -290,11 +292,9 @@ pub fn parse_oamd_payload_with_config(
 
 /// Parses OAMD using an explicit profile and EMDF payload identifier.
 ///
-/// The observed-vendor profile is deliberately narrow: it only retains a complete
-/// element-2 trim body opaquely when the bounded, formal trim parser's first
-/// error is reserved warp value 3. It does not remap or otherwise interpret
-/// that value. The payload identifier is required so callers cannot enable the
-/// observed fallback for an unrelated EMDF payload.
+/// The observed-vendor profile can retain an opaque trim element with reserved
+/// warp value 3 or recover a bounded two-block legacy screen update. Both
+/// compatibility paths require payload ID 11.
 pub fn parse_oamd_payload_with_profile(
     payload: &[u8],
     config: OamdDecoderConfig,
@@ -349,8 +349,30 @@ fn parse_oamd_payload_inner(
         let discard_unknown = element_reader.read_bit()?;
         let element = match id {
             1 => {
-                let objects = parse_object_element_reader(&mut element_reader, &object_classes)?;
-                consume_zero_padding(&mut element_reader)?;
+                let mut current = element_reader.clone();
+                let objects = match parse_object_element_reader(
+                    &mut current,
+                    &object_classes,
+                    RenderMaskSyntax::Current,
+                ) {
+                    Ok(objects) => {
+                        consume_zero_padding(&mut current)?;
+                        objects
+                    }
+                    Err(OamdError::ReservedSizeIndex)
+                        if profile == OamdParseProfile::ObservedVendorCompat
+                            && payload_id == Some(OAMD_PAYLOAD_ID) =>
+                    {
+                        parse_repeated_screen_updates(
+                            element_reader,
+                            &object_classes,
+                            &prefix,
+                            reader.clone(),
+                        )
+                        .ok_or(OamdError::ReservedSizeIndex)?
+                    }
+                    Err(error) => return Err(error),
+                };
                 OamdElement::Objects(objects)
             }
             2 => {
@@ -465,6 +487,39 @@ fn parse_oamd_payload_inner(
         elements,
         consumed_bits: initial_bits,
     })
+}
+
+/// Retry the entire declared element using the observed screen-only mask.
+/// Every field must parse, including both layers of byte-alignment padding.
+fn parse_repeated_screen_updates(
+    mut element: BitReader<'_>,
+    classes: &[ObjectClass],
+    prefix: &OamdContentPrefix,
+    mut trailer: BitReader<'_>,
+) -> Option<ObjectElement> {
+    if !matches!(
+        prefix,
+        OamdContentPrefix {
+            syntax_version: 0,
+            object_count: 16,
+            content: ContentDescription::DynamicOnly { lfe_present: true },
+            alternate_object_data_present: false,
+            element_count: 1,
+            ..
+        }
+    ) || trailer.bits_remaining() > 7
+    {
+        return None;
+    }
+    consume_zero_padding(&mut trailer).ok()?;
+    let objects =
+        parse_object_element_reader(&mut element, classes, RenderMaskSyntax::RepeatedScreen)
+            .ok()?;
+    if element.bits_remaining() > 7 {
+        return None;
+    }
+    consume_zero_padding(&mut element).ok()?;
+    Some(objects)
 }
 
 fn read_window_u8(payload: &[u8], start_bit: usize, width: u8) -> Result<u8, OamdError> {
