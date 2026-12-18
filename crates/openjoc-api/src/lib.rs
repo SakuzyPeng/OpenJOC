@@ -48,6 +48,7 @@ use openjoc_sofa::{
     parse_simple_free_field_hrir, resample_loaded_hrir_bank, resolve_hrir, resolve_hrir_f32,
 };
 
+pub use openjoc_oamd::{Position3, ReferenceScreen};
 pub use openjoc_sofa::{BuiltinHrtf, SofaLoadLimits};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, fmt, fmt::Write as _, time::Duration};
@@ -925,10 +926,13 @@ impl OpenJocSession {
     }
 }
 
-fn new_payload_decoder(config: &OpenJocConfig) -> PayloadDecoder {
+fn new_payload_decoder(
+    config: &OpenJocConfig,
+    reference_screen: Option<ReferenceScreen>,
+) -> PayloadDecoder {
     PayloadDecoder::streaming_with_oamd_profile(
         PayloadDecoderConfig {
-            reference_screen: None,
+            reference_screen,
             oamd: config.oamd,
         },
         OamdParseProfile::EtsiStrict,
@@ -1113,6 +1117,7 @@ struct RenderedBlock {
 struct PendingRenderFrame {
     frame: DecodedPayloadFrame,
     object_binding: Option<speaker::ObjectRowBinding>,
+    dependent_channels_only: bool,
     channel_locations: Vec<ChannelLocation>,
     lfe_location: Option<ChannelLocation>,
     downmix: DownmixMetadata,
@@ -1123,6 +1128,7 @@ struct PendingRenderFrame {
 
 #[derive(Debug)]
 struct SpeakerRenderer {
+    reference_screen: Option<ReferenceScreen>,
     frame_bridge: JocSpatialFrameBridge,
     bridge: JocSpatialBridge,
     layout: SpeakerLayout,
@@ -1213,6 +1219,7 @@ struct BinauralMapping {
     channel_index: usize,
     source_id: SourceId,
     hrir_entry: HrirEntryId,
+    interpolated: bool,
 }
 
 fn validate_binaural_sample_rate(sample_rate_hz: u32) -> Result<(), OpenJocError> {
@@ -1247,6 +1254,7 @@ fn prepare_binaural_bank(
             channel_index,
             source_id: SourceId::new(channel_index as u64 + 1),
             hrir_entry: entry_id,
+            interpolated: resolved.exact_entry.is_none(),
         });
     }
     let bank = HrirBank::new(sample_rate_hz, entries)?;

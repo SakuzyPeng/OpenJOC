@@ -207,6 +207,46 @@ class VersionedDependenciesTests(unittest.TestCase):
         with self.assertRaises(gate.GateError):
             self.validate_without_rewriting_metadata()
 
+    def test_adm_and_cli_dependency_cleanup_is_exact_and_lock_is_untouched(self):
+        self.bump()
+        adm = 'crates/openjoc-adm/Cargo.toml'
+        cli = 'crates/openjoc-cli/Cargo.toml'
+        adm_path = self.candidate / adm
+        cli_path = self.candidate / cli
+        adm_original = adm_path.read_bytes()
+        self.mutate(adm, 'serde_json = "1"\n\n[dev-dependencies]',
+                    '\n[dev-dependencies]\nserde_json = "1"')
+        adm_cleaned = adm_path.read_bytes()
+        self.validate_without_rewriting_metadata()  # ADM by itself
+        adm_path.write_bytes(adm_original)
+        wave = 'openjoc-wave = { version = "0.19.0", path = "../openjoc-wave" }'
+        self.mutate(cli, f'[dev-dependencies]\n{wave}\n\n', '')
+        self.validate_without_rewriting_metadata()  # CLI by itself
+        adm_path.write_bytes(adm_cleaned)
+        self.validate_without_rewriting_metadata()  # Both together
+
+        cases = [
+            (adm, 'serde_json = "1"', 'serde_json = "2"'),
+            (adm, 'serde_json = "1"', 'serde_json = { version = "1", default-features = false }'),
+            (adm, 'serde_json = "1"\n', ''),
+            (adm, 'roxmltree = "0.21.1"', 'roxmltree = "0.21.2"'),
+            (cli, wave, ''),
+            (cli, wave, wave.replace(' }', ', default-features = false }')),
+            (cli, 'terminal_size = "0.4"', 'terminal_size = "0.5"'),
+            ('Cargo.lock', 'name = "adler2"\nversion = "2.0.1"', 'name = "adler2"\nversion = "2.0.2"'),
+        ]
+        for relative, old, changed in cases:
+            with self.subTest(relative=relative, changed=changed):
+                path = self.candidate / relative
+                original = path.read_bytes()
+                try:
+                    self.mutate(relative, old, changed)
+                    with self.assertRaises(gate.GateError):
+                        self.validate_without_rewriting_metadata()
+                finally:
+                    path.write_bytes(original)
+        self.validate_without_rewriting_metadata()
+
     def test_current_repository_metadata_is_accepted_without_rewrites(self):
         for path in self.candidate.rglob('*'):
             if path.is_file():
@@ -314,12 +354,21 @@ class VersionedDependenciesTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "unsupported workspace version transition"):
             self.validate_without_rewriting_metadata()
 
+    def test_v0221_rejects_mixed_workspace_versions(self):
+        for root, version in ((self.baseline, "0.20.1"), (self.candidate, "0.22.1")):
+            for path in [root / "Cargo.lock", *root.rglob("Cargo.toml")]:
+                path.write_text(path.read_text().replace('"0.18.0"', f'"{version}"'))
+        self.validate_without_rewriting_metadata()
+        self.mutate("crates/openjoc-cli/Cargo.toml", 'version = "0.22.1"', 'version = "0.22.0"')
+        with self.assertRaisesRegex(gate.GateError, "wrong internal dependency version"):
+            self.validate_without_rewriting_metadata()
+
     def test_v0211_metadata_preserves_exact_dependency_contract(self):
         for root, version in ((self.baseline, "0.20.1"), (self.candidate, "0.21.1")):
             for path in [root / "Cargo.lock", *root.rglob("Cargo.toml")]:
                 path.write_text(path.read_text().replace('"0.18.0"', f'"{version}"'))
         self.validate_without_rewriting_metadata()
-        self.mutate("Cargo.toml", 'version = "0.21.1"', 'version = "0.22.0"')
+        self.mutate("Cargo.toml", 'version = "0.21.1"', 'version = "0.22.2"')
         with self.assertRaisesRegex(gate.GateError, "unsupported workspace version transition"):
             self.validate_without_rewriting_metadata()
 
@@ -328,7 +377,7 @@ class VersionedDependenciesTests(unittest.TestCase):
             for path in [root / "Cargo.lock", *root.rglob("Cargo.toml")]:
                 path.write_text(path.read_text().replace('"0.18.0"', f'"{version}"'))
         self.validate_without_rewriting_metadata()
-        self.mutate("Cargo.toml", 'version = "0.21.0"', 'version = "0.22.0"')
+        self.mutate("Cargo.toml", 'version = "0.21.0"', 'version = "0.22.2"')
         with self.assertRaisesRegex(gate.GateError, "unsupported workspace version transition"):
             self.validate_without_rewriting_metadata()
 

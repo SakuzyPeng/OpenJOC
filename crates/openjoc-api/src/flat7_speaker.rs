@@ -59,9 +59,16 @@ impl Flat7Speaker {
 ///
 /// Returns `None` when the access unit does not carry the single point update
 /// per lane that the presentation is defined for.
-pub(super) fn point_event(frame: &DecodedPayloadFrame) -> Option<Flat7PointEvent> {
-    let updates =
-        metadata_updates_for_frame(&frame.oamd, frame.sample_range.start_sample, None).ok()?;
+pub(super) fn point_event(
+    frame: &DecodedPayloadFrame,
+    reference_screen: Option<openjoc_oamd::ReferenceScreen>,
+) -> Option<Flat7PointEvent> {
+    let updates = metadata_updates_for_frame(
+        &frame.oamd,
+        frame.sample_range.start_sample,
+        reference_screen,
+    )
+    .ok()?;
     let (start_sample, positions) = point_positions(&updates)?;
     Some(Flat7PointEvent {
         start_sample,
@@ -95,6 +102,8 @@ fn point_positions(updates: &[MetadataUpdate]) -> Option<(usize, [CartesianPosit
             return None;
         }
         if i != 0 {
+            // This admission contract is for room-anchored point lanes, not
+            // general screen anchors (even when their geometry is known).
             let Position::Room(position) = update.position else {
                 return None;
             };
@@ -266,7 +275,7 @@ pub(super) fn point_layout(layout: &SpeakerLayout) -> Option<PointLayout> {
     // onto the matching floor speakers and leave the rest silent, instead of
     // letting the general bridge distribute the same objects over speakers the
     // stream never addresses.
-    if layout.name() == "22.2" {
+    if layout.is_system_h() {
         let mut order = Vec::with_capacity(channels.len());
         let mut seen = [false; FLAT7_POINT_CHANNEL_IDENTITIES.len()];
         for channel in channels {
@@ -569,6 +578,27 @@ mod tests {
                 "{name} leftovers stay silent"
             );
         }
+    }
+
+    #[test]
+    fn custom_layout_names_do_not_select_the_22_2_preset_mapping() {
+        let layout = SpeakerLayout::from_json_str(
+            r#"{"version":1, "name":"22.2", "speakers":[
+                {"name":"FL","azimuth":52.5,"elevation":0},
+                {"name":"FR","azimuth":-52.5,"elevation":0},
+                {"name":"FC","azimuth":0,"elevation":0},
+                {"name":"LFE1","azimuth":30,"elevation":-20,"role":"lfe"},
+                {"name":"BL","azimuth":122.5,"elevation":0},
+                {"name":"BR","azimuth":-122.5,"elevation":0},
+                {"name":"LFE2","azimuth":-30,"elevation":-20,"role":"lfe"},
+                {"name":"SiL","azimuth":90,"elevation":0},
+                {"name":"SiR","azimuth":-90,"elevation":0}
+            ]}"#,
+        )
+        .unwrap();
+        // The generic bridge owns both LFEs. The preset-only floor mapping
+        // would silently discard the second one.
+        assert_eq!(point_layout(&layout), None);
     }
 
     #[test]

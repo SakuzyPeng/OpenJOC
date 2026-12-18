@@ -18,10 +18,14 @@ The minimum supported baseline is FFmpeg 9.0:
 
 | Component | Minimum | Locally tested |
 | --- | --- | --- |
-| FFmpeg release | 9.0 | 9.0.1 (2026-08-12) |
-| libavutil | 61 | 61.1.101 |
-| libavcodec | 63 | 63.1.101 |
-| libavformat | 63 | 63.1.101 |
+| FFmpeg release | 9.0 | 9.0.1, 9.0.3 |
+| libavutil | 61 | 61.1.101, 61.1.103 |
+| libavcodec | 63 | 63.1.101, 63.1.103 |
+| libavformat | 63 | 63.1.101, 63.1.103 |
+
+The minimum SDK checks retain unpatched FFmpeg 9.0.1. The
+[packaged player and standalone tools](PLAYER_PACKAGING.md) use a separate
+patched FFmpeg 9.0.3 build; this does not raise the external bridge minimum.
 
 FFmpeg 9 is selected deliberately. It provides the current `AVChannelLayout`
 model, `AVFrame.duration`, true `AV_CHAN_BINAURAL_LEFT` /
@@ -286,9 +290,12 @@ The demux helper exposes `seek` in stream-time-base units through
 then `decoder.reset()`, then delivery of preroll packets. Seeking the demuxer
 without resetting the wrapper is an application error.
 
-The verified steady-state latency is 609 samples for physical speaker output
+The baseline latency is 609 samples for physical speaker output
 (577 QMF + 32 FinalLinkedGain) and 577 samples for built-in or 48 kHz custom
-binaural HRIRs. A custom SOFA at another rate adds the resampler's common
+binaural HRIRs. The Rust bridge reports this baseline before admission and
+after reset. Query it again after decoding the first AU: active Flat7 QMF
+adds 640 carrier samples (1,249 speaker or 1,217 binaural at 48 kHz).
+A custom SOFA at another rate adds the resampler's common
 causal filter delay; source `Data.Delay` remains part of the HRIR and is not
 added to the reported latency. The delay is
 reported separately as samples with a `1/48000` rational, never hidden in PTS.
@@ -331,8 +338,8 @@ permutation, which is useful for direct-session and cross-framework parity.
 
 The wrapper and C shim contain no CoreAudio, AudioToolbox, WASAPI, ALSA,
 PipeWire, Media Foundation, DirectShow, or platform spatial renderer. macOS
-and Linux feature builds use pkg-config. CI installs FFmpeg development
-packages on Ubuntu and Homebrew FFmpeg on macOS. Windows core code builds
+and Linux feature builds use pkg-config. The minimum SDK jobs build FFmpeg
+from source on Ubuntu and macOS. Windows core code builds
 without FFmpeg. A native Windows feature job for this external bridge is not
 qualified; it would require one pinned shared-development SDK exposing
 compatible headers, import libraries/DLLs, and pkg-config metadata.

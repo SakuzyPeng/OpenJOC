@@ -748,9 +748,12 @@ impl FfmpegDecoder {
         &self.config_fingerprint
     }
 
+    /// Returns the active session delay, falling back to preflight before admission.
     #[must_use]
     pub fn latency_samples(&self) -> usize {
-        self.latency_samples
+        self.session
+            .as_ref()
+            .map_or(self.latency_samples, OpenJocSession::latency_samples)
     }
 
     #[must_use]
@@ -909,7 +912,7 @@ impl FfmpegDecoder {
                 "cannot send input after drain; reset the wrapper first",
             ));
         }
-        if self.classification == JocClassification::ConfirmedNonJoc {
+        if self.classification == JocClassification::ConfirmedNonJoc && !packet.discontinuity {
             return Ok(BridgeStatus::NotJoc);
         }
         if !self.output.is_empty() {
@@ -1078,13 +1081,12 @@ impl FfmpegDecoder {
                         }
                         let (pts_samples, _) =
                             self.resolve_timestamp(size, inspection.unit.samples, &bytes)?;
-                        self.inspection.observe_access_unit(
+                        self.inspection.observe_access_unit_with_optional_timestamp(
                             &bytes,
                             &inspection.frames,
                             inspection.unit.sample_rate,
-                            pts_samples.map_or(0.0, |value| {
-                                value as f64 / f64::from(inspection.unit.sample_rate)
-                            }),
+                            pts_samples
+                                .map(|value| value as f64 / f64::from(inspection.unit.sample_rate)),
                             self.next_au_index,
                         );
                         self.classification = JocClassification::ConfirmedNonJoc;
@@ -1204,13 +1206,11 @@ impl FfmpegDecoder {
                     // cannot spin.
                     continue;
                 }
-                self.inspection.observe_access_unit(
+                self.inspection.observe_access_unit_with_optional_timestamp(
                     &bytes,
                     &inspection.frames,
                     inspection.unit.sample_rate,
-                    pts_samples.map_or(0.0, |value| {
-                        value as f64 / f64::from(inspection.unit.sample_rate)
-                    }),
+                    pts_samples.map(|value| value as f64 / f64::from(inspection.unit.sample_rate)),
                     self.next_au_index,
                 );
                 let mut frames = Vec::new();
@@ -4793,6 +4793,11 @@ mod tests {
                 })
                 .is_ok()
         );
+        // A new timeline must not inherit the previous Flat7 carrier delay.
+        assert_eq!(session.output_info().latency_samples, 1249);
+        session.reset();
+        assert_eq!(session.qmf_latency_samples(), 577);
+        assert_eq!(session.output_info().latency_samples, 609);
     }
 
     #[test]
@@ -5327,6 +5332,33 @@ mod tests {
     }
 
     #[test]
+    fn discontinuity_restarts_admission_after_non_joc() {
+        let mut decoder = FfmpegDecoder::new(OpenJocConfig::default()).unwrap();
+        let ordinary = ordinary_eac3_frame().repeat(2);
+        for pts in [0, 3072] {
+            assert_eq!(
+                decoder.send_packet(packet(&ordinary, Some(pts))),
+                Ok(BridgeStatus::NotJoc)
+            );
+        }
+        let before = decoder.live_inspection_snapshot();
+        assert_eq!(before.observed_au_count, 1);
+        assert!(!before.joc_present);
+
+        let joc = synthetic_joc_lifecycle_stream_with_count(4);
+        let mut next = packet(&joc, Some(480_000));
+        next.discontinuity = true;
+        assert_eq!(decoder.send_packet(next), Ok(BridgeStatus::FrameAvailable));
+        let after = decoder.live_inspection_snapshot();
+        assert_eq!(after.observation_epoch, before.observation_epoch + 1);
+        assert!(after.joc_present);
+        let ReceiveOutcome::Frame(frame) = decoder.receive_frame().unwrap() else {
+            panic!("new JOC segment must yield PCM");
+        };
+        assert_eq!(frame.pts, Some(480_000));
+    }
+
+    #[test]
     fn grouped_packets_preserve_bounded_send_receive_backpressure() {
         let frame = synthetic_joc_frame();
         let grouped = [frame.clone(), frame.clone(), frame.clone()].concat();
@@ -5590,13 +5622,18 @@ mod tests {
             ..OpenJocConfig::default()
         };
         let direct = collect_direct(config.clone(), &first, &second);
-        let (wrapper, bridged) = collect_wrapper(config, &first, &second);
+        let (mut wrapper, bridged) = collect_wrapper(config, &first, &second);
         assert_eq!(wrapper.classification(), JocClassification::ConfirmedJoc);
         let direct_pcm = direct
             .iter()
             .map(|frame| (frame.pts_samples, frame.interleaved_f32.clone()))
             .collect::<Vec<_>>();
         assert_eq!(wrapper_in_openjoc_order(&bridged), direct_pcm);
+        // 577 QMF + ten 64-sample Flat7 carrier slots + 32 linked gain.
+        assert_eq!(wrapper.latency_samples(), 1249);
+        assert_eq!(wrapper.latency_time(), (1249, Rational::SAMPLE_TIME_BASE));
+        wrapper.reset();
+        assert_eq!(wrapper.latency_samples(), 609);
     }
 
     #[test]
@@ -6340,6 +6377,48 @@ mod tests {
 
     #[cfg(feature = "ffmpeg")]
     #[test]
+    fn read_packet_keeps_each_stream_time_base() {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("openjoc-two-rates-{nonce}.mp4"));
+        let status = Command::new("ffmpeg")
+            .env_remove("DYLD_LIBRARY_PATH")
+            .env_remove("LD_LIBRARY_PATH")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=0.16",
+            ])
+            .args([
+                "-map", "0:a", "-map", "0:a", "-c:a", "eac3", "-ar:a:1", "44100",
+            ])
+            .arg(&path)
+            .status()
+            .expect("encode two audio tracks");
+        assert!(status.success());
+
+        let mut demuxer = Demuxer::open(path.to_str().expect("UTF-8 path")).expect("open MP4");
+        let expected = [Rational::SAMPLE_TIME_BASE, Rational::new(1, 44_100)];
+        assert_eq!(demuxer.target_stream_index(), 0);
+        let mut seen = [false; 2];
+        while let Some(packet) = demuxer.read_packet().expect("read packet") {
+            let index = usize::try_from(packet.stream_index).expect("stream index");
+            assert_eq!(packet.time_base, expected[index]);
+            seen[index] = true;
+        }
+        assert_eq!(seen, [true, true]);
+        assert_eq!(demuxer.time_base(), expected[0]);
+        drop(demuxer);
+        fs::remove_file(path).expect("remove MP4");
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
     fn cmaf_mp4_packets_preserve_joc_samples_and_decode_through_common_path() {
         let nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -6485,6 +6564,18 @@ mod tests {
         assert!(!snapshot.joc_present);
         assert_eq!(snapshot.format, "eac3");
         assert_eq!(snapshot.observed_au_count, 1);
+    }
+
+    #[test]
+    fn ordinary_eac3_live_snapshot_preserves_missing_pts() {
+        let mut decoder = FfmpegDecoder::new(OpenJocConfig::default()).unwrap();
+        decoder
+            .send_packet(packet(&ordinary_eac3_frame(), None))
+            .unwrap();
+        assert_eq!(decoder.drain().unwrap(), BridgeStatus::NotJoc);
+        let snapshot = decoder.live_inspection_snapshot();
+        assert_eq!(snapshot.observed_au_count, 1);
+        assert_eq!(snapshot.current_timestamp_seconds, None);
     }
 
     #[test]

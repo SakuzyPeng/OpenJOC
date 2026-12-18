@@ -113,6 +113,10 @@ a discontinuity. `openjoc_stream_decoder_copy_live_inspection_json` performs
 bounded JSON serialization only when the caller requests it, so the decode
 observer does not serialize JSON on the audio path.
 
+For an untimed stream, the snapshot has `has_timestamp = 0` and its JSON
+`current_timestamp_seconds` is `null`. An explicit zero PTS is valid. Once
+anchored, later AUs without their own PTS continue on the sample timeline.
+
 ABI 1.6 appends `hrtf_preset` to `openjoc_decoder_config`. Value `0` selects
 SADIE II D1/KU100, the default; value `1` selects SADIE II D2/KEMAR. Callers
 with an older `struct_size` continue to use D1. The retired Aachen value `2`
@@ -190,7 +194,10 @@ fragmented AUs and multiple AUs per chunk without exposing any framework type.
 `openjoc_stream_decoder_receive_frame()` returns packed float PCM in the order
 reported by its semantic channel labels. Output semantics, the exact shared
 configuration descriptor/fingerprint, and current bounded staging size are
-available before or during decoding. `OPENJOC_STATUS_NOT_JOC` distinguishes a
+available before or during decoding. Both output-info getters report the
+configured baseline delay before the first decoded AU and after reset. Query
+again after decoding: Flat7 QMF adds 640 samples to `latency_samples`
+without shifting PCM timestamps. `OPENJOC_STATUS_NOT_JOC` distinguishes a
 positive ordinary-E-AC-3 rejection; out-of-memory and external-library
 categories have dedicated numeric statuses for host error mapping.
 

@@ -6,6 +6,7 @@ use super::{
     RenderedBlock, SemanticChannelLayout, SpeakerLayout, SpeakerRenderer, VecDeque,
     add_stereo_base_downmix, base_coordinate, flat7_speaker,
 };
+use openjoc_scene::{ProgrammeAnchor, SpeakerLabel};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SpeakerPanning {
@@ -57,6 +58,7 @@ impl SpeakerRenderer {
     pub(super) fn new_with_linked_gain(
         layout: SpeakerLayout,
         downmix_policy: DownmixPolicy,
+        reference_screen: Option<super::ReferenceScreen>,
         linked_gain_enabled: bool,
         physical_speakers: bool,
     ) -> Self {
@@ -66,6 +68,7 @@ impl SpeakerRenderer {
             std::env::var_os("OPENJOC_POINT_PANNING").as_deref(),
         );
         Self {
+            reference_screen,
             assembler: BridgeControlAssembler::new_with_base_projection(
                 64,
                 dimensions,
@@ -176,8 +179,11 @@ impl SpeakerRenderer {
             && frame.decoded.reconstruction_basis.rows.len() == 15
             && base.lfe.is_some();
         let use_legacy = self.panning_policy.uses_legacy_presentation();
+        #[cfg(not(target_arch = "wasm32"))]
+        let point_start =
+            super::decode_timing::start(self.render_timing.enabled && can_start_causal);
         let point_event = if (flat7_rows || can_start_causal) && (use_legacy || !common_binding) {
-            flat7_speaker::point_event(frame)
+            flat7_speaker::point_event(frame, self.reference_screen)
         } else {
             None
         };
@@ -194,10 +200,28 @@ impl SpeakerRenderer {
                 frame.frame_index
             )));
         }
-        if can_start_causal
-            && (use_legacy || object_binding.is_none() || self.flat7_point.is_some())
-        {
+        // I0 has no LFE, but the assembled JOC input does. A leading RcLfe
+        // anchor does not grant a binding to the remaining dynamic rows.
+        let dependent_channels_only = self.panning_policy == SpeakerPanning::Automatic
+            && object_binding.is_none()
+            && base.lfe.is_some()
+            && pcm_planes.compatibility_pcm.lfe.is_none()
+            && matches!(
+                frame.programme_layout.bindings.first().map(|b| b.anchor),
+                Some(ProgrammeAnchor::Speaker(SpeakerLabel::RcLfe))
+            )
+            && frame
+                .programme_layout
+                .validate_joc_output(frame.decoded.reconstruction_basis.rows.len())
+                .is_ok();
+        // Never switch clocks mid-presentation. A splice clears flat7_point.
+        let start_unbound = object_binding.is_none() && !dependent_channels_only;
+        if can_start_causal && (use_legacy || start_unbound || self.flat7_point.is_some()) {
             if let Some(event) = point_event.as_ref() {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(elapsed) = super::decode_timing::finish(point_start) {
+                    self.render_timing.bridge_control_assembly += elapsed;
+                }
                 let block = self.render_flat7_point_block(frame, base, event)?;
                 self.next_input_frame = self.next_input_frame.saturating_add(1);
                 rendered.push(block);
@@ -222,6 +246,7 @@ impl SpeakerRenderer {
         self.pending_frames.push_back(PendingRenderFrame {
             frame: frame.clone(),
             object_binding,
+            dependent_channels_only,
             channel_locations: base.channel_locations.clone(),
             lfe_location: base.lfe_location,
             downmix: base.downmix,
@@ -345,6 +370,8 @@ impl SpeakerRenderer {
                 Some((planes, locations)) => (planes, locations),
                 None => (&[], &[]),
             };
+        #[cfg(not(target_arch = "wasm32"))]
+        let spatial_start = super::decode_timing::start(self.render_timing.enabled);
         let rendered = state.render(
             &rows,
             &quadrature_rows,
@@ -353,6 +380,10 @@ impl SpeakerRenderer {
             bed_locations,
             event,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(elapsed) = super::decode_timing::finish(spatial_start) {
+            self.render_timing.spatial_bridge_render += elapsed;
+        }
         // Return the buffers even when the render fails, so a bad frame does
         // not cost the next one an allocation.
         self.flat7_row_scratch = rows;
@@ -403,7 +434,18 @@ impl SpeakerRenderer {
                 pending.compatibility_pcm.as_ref(),
                 aligned_frame.timeline.logical_start_sample,
                 pending.object_binding.is_some(),
+                pending.dependent_channels_only,
             )?);
+            // Reset only spatial history, at the aligned AU boundary. In
+            // particular, do not inherit unbound positions on re-admission.
+            if self
+                .pending_frames
+                .front()
+                .is_some_and(|next| next.dependent_channels_only != pending.dependent_channels_only)
+            {
+                self.assembler.reset();
+                self.bridge.reset();
+            }
         }
         Ok(rendered)
     }
@@ -415,6 +457,7 @@ impl SpeakerRenderer {
         compatibility_pcm: Option<&DecodedAccessUnitPcm>,
         logical_start_sample: u64,
         object_rows_bound: bool,
+        dependent_channels_only: bool,
     ) -> Result<RenderedBlock, OpenJocError> {
         if frame.sample_range.start_sample != self.expected_sample {
             return Err(OpenJocError::Render(format!(
@@ -436,6 +479,12 @@ impl SpeakerRenderer {
         let common_profile_stereo = self.uses_compatibility_stereo(frame);
         let calibrated_base = base.with_dialnorm_applied();
         let mut calibrated_frame = frame.clone();
+        if dependent_channels_only {
+            // The fallback projects decoded channels, not unbound object events.
+            calibrated_frame.oamd.elements.retain(|element| {
+                !matches!(&element.element, openjoc_oamd::OamdElement::Objects(_))
+            });
+        }
         for row in &mut calibrated_frame.decoded.reconstruction_basis.rows {
             base.apply_dialnorm_to_samples(row);
         }
@@ -465,14 +514,20 @@ impl SpeakerRenderer {
         #[cfg(not(target_arch = "wasm32"))]
         let assembly_start = super::decode_timing::start(self.render_timing.enabled);
         let (control, first_object_quantum) = match self.panning_policy {
-            SpeakerPanning::Automatic => self.assembler.assemble_automatic_speaker_frame(
-                &calibrated_frame,
-                base_coordinates,
-                object_rows_bound,
-            )?,
+            SpeakerPanning::Automatic => self
+                .assembler
+                .assemble_automatic_speaker_frame_with_reference_screen(
+                    &calibrated_frame,
+                    base_coordinates,
+                    object_rows_bound,
+                    self.reference_screen,
+                )?,
             policy => (
-                self.assembler
-                    .assemble_frame(&calibrated_frame, base_coordinates, None)?,
+                self.assembler.assemble_frame(
+                    &calibrated_frame,
+                    base_coordinates,
+                    self.reference_screen,
+                )?,
                 (policy == SpeakerPanning::Objects).then_some(0),
             ),
         };
@@ -522,7 +577,13 @@ impl SpeakerRenderer {
                 usize::try_from(event.quantum.saturating_mul(32)).ok() == Some(start)
             });
             let updates = event.map(|event| event.updates.as_slice());
-            let ramp_duration = event.map_or(0, |event| u64::from(event.ramp_duration));
+            // This fallback has only implicit Base channels. An unbound
+            // object ramp must not fade those channels in from silence.
+            let ramp_duration = if dependent_channels_only {
+                0
+            } else {
+                event.map_or(0, |event| u64::from(event.ramp_duration))
+            };
             let silence = &zero[start..end];
             let base_planes = bridge_frame.basis.base_full_band_pcm.iter().map(|plane| {
                 if stereo || objects {
@@ -537,7 +598,7 @@ impl SpeakerRenderer {
                 .rows
                 .iter()
                 .map(|row| {
-                    if common_profile_stereo && !objects {
+                    if dependent_channels_only || (common_profile_stereo && !objects) {
                         silence
                     } else {
                         &row[start..end]

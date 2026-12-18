@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.22.1] — 2026-12-14
+
+### Fixed
+
+- Preserve decoded dependent front-height channels and LFE in the automatic speaker
+  fallback when the programme has a leading LFE anchor but no usable object
+  binding. A ground-only input stays ground-only; this does not recreate
+  missing object positions or switch an already-running causal presentation
+  to a different clock midstream.
+- Report the OpenJOC build version in `render-scene` version output.
+
+## [0.22.0] — 2026-12-14
+
 ### Added
 
 - Resolve the codec-domain JOC operator `T(t)` inside the legacy Flat7 point
@@ -64,6 +77,9 @@
 
 ### Changed
 
+- Update the patched FFmpeg build for the OpenJOC Player Bundle and
+  standalone FFmpeg tools to 9.0.3. The native decoder patch and external
+  bridge minimum (FFmpeg 9.0) are unchanged.
 - Physical speaker renders now project bound JOC rows onto the requested
   layout at their dynamic OAMD positions by default. They mix LFE separately
   and drain the linked limiter's final 32 PCM frames. Other supported material
@@ -85,6 +101,12 @@
   presentation with a 1,312-sample OAMD offset and a repeated screen
   update. Updates crossing the AU boundary follow the audio clock into
   the next frame. Strict validation retains its original checks.
+- Keep direct binaural renders on the same session path when using
+  `--normalize-peak` or `--performance-report`. Profiling no longer shifts the
+  audio, and normalization applies a single gain to the same waveform.
+- Reserve the legacy Flat7 floor mapping for the built-in `22.2` preset.
+  A custom layout named `22.2` now uses its declared speakers instead of
+  silently dropping its second LFE channel.
 - The decoder, `inspect`, `census` and `diagnose-oamd` now recognize an EMDF
   container split across consecutive audio-block `skipfld` fields in one
   syncframe. Every field except the last must fill the 511-byte limit, and

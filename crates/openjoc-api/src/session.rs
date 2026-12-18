@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 
 #[derive(Default)]
 struct SessionOptions<'a> {
+    reference_screen: Option<super::ReferenceScreen>,
     external_asset: Option<&'a [u8]>,
     custom_sofa_load_limits: Option<SofaLoadLimits>,
     listener_orientation_enabled: bool,
@@ -54,6 +55,22 @@ impl OpenJocSession {
     /// touched; separate sessions can run concurrently on separate threads.
     pub fn new(config: OpenJocConfig) -> Result<Self, OpenJocError> {
         Self::new_with_builtin_hrtf_asset(config, None)
+    }
+
+    /// Creates a session with caller-supplied reference screen geometry in normalized
+    /// room coordinates. `None` is identical to [`Self::new`], including errors for
+    /// unresolved screen anchors. Geometry stays fixed across resets and splices.
+    pub fn new_with_reference_screen(
+        config: OpenJocConfig,
+        reference_screen: Option<super::ReferenceScreen>,
+    ) -> Result<Self, OpenJocError> {
+        Self::new_with_session_options(
+            config,
+            SessionOptions {
+                reference_screen,
+                ..SessionOptions::default()
+            },
+        )
     }
 
     /// Creates an explicitly opted-in binaural session with device-independent
@@ -166,6 +183,7 @@ impl OpenJocSession {
         options: SessionOptions<'_>,
     ) -> Result<Self, OpenJocError> {
         let SessionOptions {
+            reference_screen,
             external_asset,
             custom_sofa_load_limits,
             listener_orientation_enabled,
@@ -174,6 +192,13 @@ impl OpenJocSession {
             orientation_preparer,
         } = options;
         config.validate()?;
+        if let Some(screen) = reference_screen {
+            screen.validate().map_err(|_| {
+                OpenJocError::InvalidConfig(
+                    "reference_screen: bottom_left must be finite; width and height must be finite and non-negative".to_owned(),
+                )
+            })?;
+        }
         if listener_orientation_enabled && config.render_mode != RenderMode::Binaural {
             return Err(OpenJocError::InvalidConfig(
                 "listener orientation is only valid for binaural rendering".to_owned(),
@@ -188,6 +213,7 @@ impl OpenJocSession {
         let speaker = SpeakerRenderer::new_with_linked_gain(
             speaker_layout,
             config.downmix,
+            reference_screen,
             config.render_mode != RenderMode::Binaural,
             config.render_mode != RenderMode::Binaural,
         );
@@ -212,7 +238,7 @@ impl OpenJocSession {
         audio_decoder.enable_legacy_flat7_dither();
         audio_decoder.set_dialnorm_mode(config.dialnorm);
         Ok(Self {
-            payload_decoder: new_payload_decoder(&config),
+            payload_decoder: new_payload_decoder(&config, reference_screen),
             audio_decoder,
             speaker,
             binaural,
@@ -261,10 +287,26 @@ impl OpenJocSession {
         }
     }
 
-    /// Returns the active QMF reconstruction latency in samples.
+    /// Returns the active QMF latency, or the baseline before the first AU.
     #[must_use]
     pub fn qmf_latency_samples(&self) -> usize {
-        self.speaker.qmf_latency_samples()
+        if self.core_stream_type.is_some() {
+            self.speaker.qmf_latency_samples()
+        } else {
+            super::QMF_LATENCY_SAMPLES
+        }
+    }
+
+    /// Exact and interpolated virtual speaker counts for the static binaural CLI report.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn static_hrir_coverage(&self) -> Option<(usize, usize)> {
+        let state = self.binaural.as_ref()?;
+        if state.listener_orientation_enabled() {
+            return None;
+        }
+        let interpolated = state.mappings.iter().filter(|m| m.interpolated).count();
+        Some((state.mappings.len() - interpolated, interpolated))
     }
 
     /// Returns the declared scope of the codec-domain spatial operator.
@@ -287,13 +329,13 @@ impl OpenJocSession {
     #[must_use]
     pub fn latency_samples(&self) -> usize {
         if self.config.render_mode == RenderMode::Binaural {
-            self.speaker.qmf_latency_samples()
+            self.qmf_latency_samples()
                 + self
                     .binaural
                     .as_ref()
                     .map_or(0, |state| state.lfe_delay.delay_samples())
         } else {
-            self.speaker.qmf_latency_samples() + FINAL_LINKED_GAIN_LATENCY_SAMPLES
+            self.qmf_latency_samples() + FINAL_LINKED_GAIN_LATENCY_SAMPLES
         }
     }
 
@@ -302,6 +344,15 @@ impl OpenJocSession {
     #[must_use]
     pub fn effective_config_descriptor(&self) -> String {
         let mut descriptor = self.config.effective_config_descriptor();
+        if let Some(screen) = self.speaker.reference_screen {
+            let p = screen.bottom_left;
+            write!(
+                descriptor,
+                "\nreference_screen={},{},{},{},{}",
+                p.x, p.y, p.z, screen.width, screen.height
+            )
+            .expect("writing to String cannot fail");
+        }
         if self.speaker.panning_policy == super::speaker::SpeakerPanning::Objects {
             descriptor.push_str("\npoint_panning=objects");
         } else if self.speaker.panning_policy == super::speaker::SpeakerPanning::Phase {
@@ -449,7 +500,7 @@ impl OpenJocSession {
         let Ok(updates) = openjoc_scene::metadata_updates_for_frame(
             &frame.oamd,
             frame.sample_range.start_sample,
-            None,
+            self.speaker.reference_screen,
         ) else {
             return;
         };
@@ -950,8 +1001,10 @@ impl OpenJocSession {
             if let Some(binaural) = self.binaural.as_mut() {
                 binaural.begin_drain()?;
             }
-            let payload =
-                std::mem::replace(&mut self.payload_decoder, new_payload_decoder(&self.config));
+            let payload = std::mem::replace(
+                &mut self.payload_decoder,
+                new_payload_decoder(&self.config, self.speaker.reference_screen),
+            );
             let (_, reconstruction_tail) = payload.finish_streaming_with_reconstruction_tail()?;
             let rendered = self
                 .speaker
@@ -1043,7 +1096,7 @@ impl OpenJocSession {
         }
         self.audio_decoder.reset();
         self.audio_decoder.set_dialnorm_mode(self.config.dialnorm);
-        self.payload_decoder = new_payload_decoder(&self.config);
+        self.payload_decoder = new_payload_decoder(&self.config, self.speaker.reference_screen);
         self.object_positions.clear();
         #[cfg(not(target_arch = "wasm32"))]
         if self.decode_timing.enabled {

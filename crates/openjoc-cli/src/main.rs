@@ -1,8 +1,10 @@
 // pattern: Imperative Shell
 
 mod banner;
+#[cfg(test)]
 mod comparison;
 mod eac3_decode;
+mod export_positions;
 mod fixture_census;
 mod joc_render;
 mod oamd_forensics;
@@ -62,7 +64,7 @@ use std::{
 };
 use terminal::TerminalCapabilities;
 
-const USAGE: &str = "usage: openjoc --version\n       openjoc inspect FILE [--json] [--aus] [--objects] [--emdf] [--verbose] [--au-range START:END] [--trim-config-count N]\n       openjoc decode FILE -o DIR [--downmix FILE | --internal-base] [--streaming] [--internal-base-policy current-default|codec-core] [--drc disabled|line|rf|custom] [--drc-boost 0..=100 --drc-cut 0..=100] [--validation-profile auto|etsi-strict|observed-vendor-compat] [--trim-config-count N] [--output-format f32|f64]\n       openjoc export-adm INPUT -o OUTPUT.wav|OUTPUT.bw64 [--adm-policy best-effort|strict] [--no-progress] [--overwrite]\n       openjoc validate-adm FILE [--json]\n       openjoc sofa inspect FILE [--json]\n       openjoc render-scene SCENE --binaural-sofa FILE --output DIR --backend direct|partitioned [--partition-size N] [--block-size N] [--json]\n       openjoc render-joc FILE (--layout PRESET | --layout-file CUSTOM.json) --output OUTPUT.wav|OUTPUT.caf [--downmix auto|loro|ltrt] [--dialnorm default|digital|analog] [--normalize-peak TARGET_DBFS] [--binaural-sofa HRTF.sofa --backend direct|partitioned --partition-size N --lfe-policy exclude|equal-power-dual-mono] [--validation-profile auto|etsi-strict|observed-vendor-compat] [--trim-config-count N] [--internal-base-policy current-default|codec-core] [--drc disabled|line|rf|custom] [--drc-boost 0..=100 --drc-cut 0..=100] [--output-format f32|f64] [--diagnostic-contribution full|base-only|reconstruction-only] [--no-progress] [--performance-report FILE.json] [--overwrite]\n       openjoc diagnose-tools FILE --vector-id ID --json OUTPUT\n       openjoc census [MANIFEST] -o DIR\n       openjoc diagnose-oamd FILE [-o DIR] [--access-unit N | --au START..END | --all-access-units] [--trim-config-count N] [--diff-payload-11] [--warp-hypotheses] [--adm-reference PATH] [--json PATH] [--force]\n       openjoc decode-payload --downmix FILE --joc FILE --oamd FILE -o DIR [--validation-profile auto|etsi-strict|observed-vendor-compat] [--output-format f32|f64] [--trim-config-count N] [--screen-origin-x X --screen-origin-y Y --screen-origin-z Z --screen-width W --screen-height H]";
+const USAGE: &str = "usage: openjoc --version\n       openjoc inspect FILE [--json] [--aus] [--objects] [--emdf] [--verbose] [--au-range START:END] [--trim-config-count N]\n       openjoc decode FILE -o DIR [--downmix FILE | --internal-base] [--streaming] [--internal-base-policy current-default|codec-core] [--drc disabled|line|rf|custom] [--drc-boost 0..=100 --drc-cut 0..=100] [--validation-profile auto|etsi-strict|observed-vendor-compat] [--trim-config-count N] [--output-format f32|f64]\n       openjoc export-positions INPUT.ec3 -o FILE [--format jsonl|csv] [--overwrite]\n       openjoc export-adm INPUT -o OUTPUT.wav|OUTPUT.bw64 [--adm-policy best-effort|strict] [--no-progress] [--overwrite]\n       openjoc validate-adm FILE [--json]\n       openjoc sofa inspect FILE [--json]\n       openjoc render-scene SCENE --binaural-sofa FILE --output DIR --backend direct|partitioned [--partition-size N] [--block-size N] [--json]\n       openjoc render-joc FILE (--layout PRESET | --layout-file CUSTOM.json) --output OUTPUT.wav|OUTPUT.caf [--downmix auto|loro|ltrt] [--dialnorm default|digital|analog] [--normalize-peak TARGET_DBFS] [--binaural-sofa HRTF.sofa --backend direct|partitioned --partition-size N --lfe-policy exclude|equal-power-dual-mono] [--validation-profile auto|etsi-strict|observed-vendor-compat] [--trim-config-count N] [--internal-base-policy current-default|codec-core] [--drc disabled|line|rf|custom] [--drc-boost 0..=100 --drc-cut 0..=100] [--output-format f32|f64] [--diagnostic-contribution full|base-only|reconstruction-only] [--no-progress] [--performance-report FILE.json] [--overwrite]\n       openjoc diagnose-tools FILE --vector-id ID --json OUTPUT\n       openjoc census [MANIFEST] -o DIR\n       openjoc diagnose-oamd FILE [-o DIR] [--access-unit N | --au START..END | --all-access-units] [--trim-config-count N] [--diff-payload-11] [--warp-hypotheses] [--adm-reference PATH] [--json PATH] [--force]\n       openjoc decode-payload --downmix FILE --joc FILE --oamd FILE -o DIR [--validation-profile auto|etsi-strict|observed-vendor-compat] [--output-format f32|f64] [--trim-config-count N] [--screen-origin-x X --screen-origin-y Y --screen-origin-z Z --screen-width W --screen-height H]";
 
 // Capture diagnostics are deliberately bounded. Full sample arrays belong in
 // the explicit row WAV artifacts; per-frame Debug output must never duplicate
@@ -160,6 +162,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         {
             print_command_help(command)
         }
+        Some("export-positions") => export_positions::run(&arguments[1..]),
         Some("inspect") => stream_inspect::run(&arguments[1..]),
         Some("export-adm") => export_adm(&arguments[1..], terminal),
         Some("validate-adm") => validate_adm(&arguments[1..]),
@@ -211,6 +214,7 @@ fn append_home(output: &mut String, color: bool) -> Result<(), std::fmt::Error> 
     output.push_str(concat!(
         "    openjoc inspect <FILE> [--json] [--aus] [--objects] [--emdf] [--verbose] [--au-range START:END] [--trim-config-count N]\n",
         "    openjoc decode <FILE> -o <DIR> [--validation-profile <PROFILE>] [--internal-base] [--streaming]\n",
+        "    openjoc export-positions <INPUT.ec3> -o <FILE> [--format jsonl|csv] [--overwrite]\n",
         "    openjoc export-adm <INPUT|SCENE_DIR> -o <OUTPUT.wav|OUTPUT.bw64> [--adm-policy best-effort|strict]\n",
         "    openjoc validate-adm <FILE> [--json]\n",
         "    openjoc self-test [--fixture <JOC.ec3>]\n",
@@ -235,6 +239,7 @@ fn append_help(output: &mut String, color: bool) -> Result<(), std::fmt::Error> 
     output.push_str(concat!(
         "    openjoc inspect <FILE> [--json] [--aus] [--objects] [--emdf] [--verbose] [--au-range START:END] [--trim-config-count N]\n",
         "    openjoc decode <FILE> -o <DIR> [--downmix <FILE> | --internal-base] [--streaming]\n",
+        "    openjoc export-positions <INPUT.ec3> -o <FILE> [--format jsonl|csv] [--overwrite]\n",
         "    openjoc export-adm <INPUT|SCENE_DIR> -o <OUTPUT.wav|OUTPUT.bw64> [--adm-policy best-effort|strict] [--overwrite]\n",
         "    openjoc validate-adm <FILE> [--json]\n",
         "    openjoc self-test [--fixture <JOC.ec3>]\n",
@@ -265,6 +270,7 @@ fn append_help(output: &mut String, color: bool) -> Result<(), std::fmt::Error> 
     output.push_str(concat!(
         "  inspect         Inspect E-AC-3 access units and JOC metadata\n",
         "  decode          Decode metadata plus diagnostic ReconstructionBasis rows\n",
+        "  export-positions Export timed OAMD slot updates without decoding audio\n",
         "  export-adm      Export reconstructed interoperable ADM BWF; it is not the original ADM master\n",
         "  validate-adm    Validate supported RIFF/RF64 ADM BWF structure and relationships\n",
         "  self-test       Run a bounded installation/fixture health report\n",
@@ -315,6 +321,9 @@ fn append_help(output: &mut String, color: bool) -> Result<(), std::fmt::Error> 
 
 fn print_command_help(command: &str) -> Result<(), Box<dyn Error>> {
     let help = match command {
+        "export-positions" => {
+            "usage: openjoc export-positions INPUT.ec3 -o FILE [--format jsonl|csv] [--overwrite]\n\nStreams source-sample timed OAMD updates from raw E-AC-3; default: JSON Lines, schema 1.\n"
+        }
         "inspect" => concat!(
             "usage: openjoc inspect <FILE> [--json] [--aus] [--objects] [--emdf] [--verbose] [--au-range START:END] [--trim-config-count N]\n\n",
             "Inspects raw EC3 or a seekable ordinary MP4/M4A E-AC-3 track. Reports both\n",
@@ -479,18 +488,26 @@ fn export_adm(arguments: &[String], terminal: TerminalCapabilities) -> Result<()
     {
         fs::create_dir_all(parent)?;
     }
-    let output_stage = unique_adm_sibling(&output, "partial")?;
-    let report_stage = unique_adm_sibling(&report_path, "partial")?;
+    let output_stage = unique_output_sibling(&output, "partial")?;
+    let report_stage = unique_output_sibling(&report_path, "partial")?;
     let progress_enabled = terminal.progress_is_tty() && !no_progress;
     let result = (|| -> Result<_, Box<dyn Error>> {
-        let (report, streaming_stats) = if input.is_dir()
-            || input
-                .extension()
-                .is_some_and(|extension| extension == "json")
+        let scene = if input.is_dir() {
+            Some(load_scene_directory(&input)?)
+        } else if input
+            .extension()
+            .is_some_and(|extension| extension == "json")
         {
-            let (scene, cleanup) = load_scene_for_adm(&input)?;
-            debug_assert!(cleanup.is_none());
-            (write_adm_bwf(&output_stage, &scene, policy)?, None)
+            Some((ObjectScene::from_json(&fs::read_to_string(&input)?)?, None))
+        } else {
+            None
+        };
+        let (report, streaming_stats) = if let Some((scene, profile)) = scene {
+            let mut report = write_adm_bwf(&output_stage, &scene, policy)?;
+            // The scene writer checks the structural mapping, not the original
+            // carrier. A label can describe an admitted mapping, never grant one.
+            report.decoded_joc_binding_profile = report.decoded_joc_binding_profile.and(profile);
+            (report, None)
         } else {
             let kind = compressed_input_kind(&input)?;
             let result = stream_compressed_adm(
@@ -691,12 +708,14 @@ fn stream_compressed_adm(
     Ok((report, stats))
 }
 
-fn unique_adm_sibling(path: &Path, role: &str) -> Result<PathBuf, Box<dyn Error>> {
+fn unique_output_sibling(path: &Path, role: &str) -> Result<PathBuf, Box<dyn Error>> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ADM path has no filename"))?;
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "output path has no filename")
+        })?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| io::Error::other("system clock is before UNIX epoch"))?
@@ -713,7 +732,7 @@ fn unique_adm_sibling(path: &Path, role: &str) -> Result<PathBuf, Box<dyn Error>
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "could not allocate unique ADM staging path",
+        "could not allocate unique output staging path",
     )
     .into())
 }
@@ -729,9 +748,9 @@ fn commit_adm_pair(
         // Never replace a destination created after preflight. Hard links make
         // individual files visible atomically where supported; the portable
         // create-new/copy fallback can expose a partial file while copying.
-        publish_adm_no_replace(staged_output, output, |from, to| fs::hard_link(from, to))?;
+        publish_no_replace(staged_output, output, |from, to| fs::hard_link(from, to))?;
         if let Err(error) =
-            publish_adm_no_replace(staged_report, report, |from, to| fs::hard_link(from, to))
+            publish_no_replace(staged_report, report, |from, to| fs::hard_link(from, to))
         {
             let _ = fs::remove_file(output);
             return Err(error.into());
@@ -742,11 +761,11 @@ fn commit_adm_pair(
     }
     let output_backup = output
         .exists()
-        .then(|| unique_adm_sibling(output, "backup"))
+        .then(|| unique_output_sibling(output, "backup"))
         .transpose()?;
     let report_backup = report
         .exists()
-        .then(|| unique_adm_sibling(report, "backup"))
+        .then(|| unique_output_sibling(report, "backup"))
         .transpose()?;
     if let Some(backup) = &output_backup {
         fs::rename(output, backup)?;
@@ -787,7 +806,7 @@ fn commit_adm_pair(
     Ok(())
 }
 
-fn publish_adm_no_replace(
+fn publish_no_replace(
     staged: &Path,
     destination: &Path,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
@@ -870,17 +889,9 @@ fn self_test(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let mut failed = false;
     println!("VERSION      PASS ({})", package_metadata().version);
-    println!("C_ABI        PASS (1.4-experimental)");
+    println!("C_ABI        NOT_APPLICABLE (CLI does not link the C ABI)");
 
-    let stage_root = create_adm_temp_root()?;
-    let adm_path = stage_root.join("self-test.wav");
-    match load_scene_for_adm(Path::new("fixtures/adm/reconstructed-scene.json")).and_then(
-        |(scene, _)| {
-            write_adm_bwf(&adm_path, &scene, AdmPolicy::BestEffort)?;
-            validate_adm_bwf(&adm_path)?;
-            Ok(())
-        },
-    ) {
+    match self_test_adm() {
         Ok(()) => println!("ADM_EXPORT   PASS"),
         Err(error) => {
             failed = true;
@@ -899,7 +910,6 @@ fn self_test(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         ] {
             println!("{label:<12} NOT_APPLICABLE");
         }
-        let _ = fs::remove_dir_all(&stage_root);
         return if failed {
             Err(io::Error::other("OpenJOC self-test failed").into())
         } else {
@@ -964,7 +974,6 @@ fn self_test(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             println!("HRTF         FAIL");
         }
     }
-    let _ = fs::remove_dir_all(&stage_root);
     if failed {
         Err(io::Error::other("OpenJOC self-test failed").into())
     } else {
@@ -1017,6 +1026,7 @@ struct SceneManifestDisk {
     duration_samples: u64,
     objects: Vec<ObjectManifestDisk>,
     semantic_binding: SemanticBindingState,
+    decoded_joc_binding_profile: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1025,25 +1035,9 @@ struct ObjectManifestDisk {
     class: openjoc_scene::ObjectClass,
 }
 
-fn load_scene_for_adm(input: &Path) -> Result<(ObjectScene, Option<PathBuf>), Box<dyn Error>> {
-    if input.is_dir() {
-        return Ok((load_scene_directory(input)?, None));
-    }
-    if input
-        .extension()
-        .is_some_and(|extension| extension == "json")
-    {
-        let scene = ObjectScene::from_json(&fs::read_to_string(input)?)?;
-        return Ok((scene, None));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "compressed ADM inputs must use the production streaming path",
-    )
-    .into())
-}
-
-fn load_scene_directory(directory: &Path) -> Result<ObjectScene, Box<dyn Error>> {
+fn load_scene_directory(
+    directory: &Path,
+) -> Result<(ObjectScene, Option<&'static str>), Box<dyn Error>> {
     let manifest: SceneManifestDisk =
         serde_json::from_slice(&fs::read(directory.join("scene.json"))?)?;
     let reconstruction_basis = if directory
@@ -1091,17 +1085,28 @@ fn load_scene_directory(directory: &Path) -> Result<ObjectScene, Box<dyn Error>>
         semantic_binding: manifest.semantic_binding,
     };
     scene.validate()?;
-    Ok(scene)
+    let profile = manifest
+        .decoded_joc_binding_profile
+        .as_deref()
+        .and_then(DecodedJocBindingProfile::known_profile_name);
+    Ok((scene, profile))
 }
 
-fn create_adm_temp_root() -> Result<PathBuf, Box<dyn Error>> {
+fn self_test_adm() -> Result<(), Box<dyn Error>> {
+    let scene = ObjectScene::from_json(include_str!("../fixtures/adm/reconstructed-scene.json"))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| io::Error::other("system clock is before UNIX epoch"))?
         .as_nanos();
     let root = env::temp_dir().join(format!("openjoc-adm-{}-{stamp}", std::process::id()));
     fs::create_dir(&root)?;
-    Ok(root)
+    let output = root.join("self-test.wav");
+    let result = write_adm_bwf(&output, &scene, AdmPolicy::BestEffort)
+        .and_then(|_| validate_adm_bwf(&output));
+    let cleanup = fs::remove_dir_all(root);
+    result?;
+    cleanup?;
+    Ok(())
 }
 
 fn append_heading(output: &mut String, heading: &str, color: bool) -> Result<(), std::fmt::Error> {
@@ -1299,7 +1304,7 @@ fn decode_payload(values: &[String]) -> Result<(), Box<dyn Error>> {
         },
     )?;
     let scene = decoder.finish()?;
-    write_scene(&arguments.output, &scene, arguments.output_format)?;
+    write_scene(&arguments.output, &scene, arguments.output_format, None)?;
     Ok(())
 }
 
@@ -1880,6 +1885,22 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
     let selected_profile =
         eac3_decode::resolve_profile_for_stream(stream, config, arguments.validation_profile)?;
     let sink_output = arguments.output.clone();
+    let mut capture_profile = None;
+    let capture_frame = |frame_index,
+                         metadata: &openjoc_eac3::JocMetadataFrame,
+                         frame: &openjoc_scene::DecodedPayloadFrame| {
+        // In capture mode the final committed token covers every frame, even
+        // after the bounded debug writer has stopped emitting diagnostics.
+        capture_profile.clone_from(&frame.decoded_joc_binding);
+        write_frame_debug(
+            &sink_output,
+            frame_index,
+            metadata,
+            frame,
+            arguments.validation_profile,
+        )
+        .map_err(|error| eac3_decode::DecodeEac3Error::Sink(error.to_string()))
+    };
     let scene = if arguments.internal_base {
         let dither = deterministic_dither_values();
         let mut base_capture = InternalBasePcm {
@@ -1892,16 +1913,7 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
             selected_profile,
             &dither,
             arguments.internal_base_policy,
-            |frame_index, metadata, frame| {
-                write_frame_debug(
-                    &sink_output,
-                    frame_index,
-                    metadata,
-                    frame,
-                    arguments.validation_profile,
-                )
-                .map_err(|error| eac3_decode::DecodeEac3Error::Sink(error.to_string()))
-            },
+            capture_frame,
             |access_unit, pcm| {
                 base_capture
                     .append(access_unit, pcm)
@@ -1936,19 +1948,15 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
             lfe.as_ref(),
             config,
             selected_profile,
-            |frame_index, metadata, frame| {
-                write_frame_debug(
-                    &sink_output,
-                    frame_index,
-                    metadata,
-                    frame,
-                    arguments.validation_profile,
-                )
-                .map_err(|error| eac3_decode::DecodeEac3Error::Sink(error.to_string()))
-            },
+            capture_frame,
         )?
     };
-    write_scene(&arguments.output, &scene, arguments.output_format)
+    write_scene(
+        &arguments.output,
+        &scene,
+        arguments.output_format,
+        capture_profile.as_ref(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2645,9 +2653,13 @@ fn use_embedded_render_session(
     let diagnostic_renderer = arguments.topology.is_some()
         || arguments.diagnostic_contribution != SpatialContributionMode::Full;
     if arguments.binaural {
+        // Profiling and peak normalization must observe the same virtual
+        // speaker presentation as an ordinary direct binaural render.
+        #[cfg(target_arch = "wasm32")]
+        if arguments.performance_report.is_some() {
+            return Ok(false);
+        }
         return Ok(!diagnostic_renderer
-            && arguments.performance_report.is_none()
-            && arguments.normalize_peak.is_none()
             && arguments.binaural_backend == joc_render::BinauralBackend::Direct);
     }
     #[cfg(target_arch = "wasm32")]
@@ -3290,7 +3302,47 @@ fn render_joc_with_embedded_session(
                 format!("effective config SHA-256: {config_fingerprint}"),
             ],
         };
-        if !arguments.binaural {
+        if let Some((exact, interpolated)) = session.static_hrir_coverage() {
+            let extra = &mut presentation.extra;
+            let preset = SpeakerLayoutPreset::for_name(&arguments.layout)?;
+            extra.push("output mode: binaural stereo (L/R ears)".to_owned());
+            extra.push(format!("virtual speaker layout: {}", arguments.layout));
+            extra.push(format!("virtual speaker count: {}", exact + interpolated));
+            if let Some(path) = &arguments.binaural_sofa {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("<unnamed>");
+                extra.push(format!("SOFA: {name}"));
+                extra.push("HRTF source: user SOFA".to_owned());
+                extra.push("HRTF dataset: user-provided SOFA".to_owned());
+            } else {
+                let metadata = arguments.binaural_hrtf.metadata();
+                extra.push(format!("HRTF source: built-in {}", metadata.id));
+                extra.push(format!(
+                    "HRTF dataset: {}; {}",
+                    metadata.dataset, metadata.subject
+                ));
+            }
+            let latency = session.latency_samples() - session.qmf_latency_samples();
+            let tail = output_frames.saturating_sub(timing.samples);
+            let policy = arguments
+                .lfe_policy
+                .map_or("not-applicable", joc_render::BinauralLfePolicy::name);
+            extra.push(format!(
+                "HRIR coverage: {exact} exact, {interpolated} interpolated"
+            ));
+            extra.push("binaural backend: direct".to_owned());
+            extra.push(format!("algorithmic latency: {latency} samples"));
+            extra.push(format!("LFE policy: {policy}"));
+            extra.push(format!("virtual LFE index: {:?}", preset.lfe_index()));
+            extra.push(format!("input samples: {}", timing.samples));
+            extra.push(format!("convolution tail: {tail} samples"));
+            extra
+                .push("automatic bridge-control: enabled unless --topology is supplied".to_owned());
+            extra.push("CONTROL.json requirement: none".to_owned());
+            extra.push("vendor binaural fidelity: not claimed".to_owned());
+        } else if !arguments.binaural {
             let panning = if session.renders_decoded_objects() {
                 "decoded objects at OAMD positions"
             } else {
@@ -4391,6 +4443,7 @@ fn write_scene(
     output: &Path,
     scene: &openjoc_scene::ObjectScene,
     sample_format: SampleFormat,
+    capture_profile: Option<&DecodedJocBindingProfile>,
 ) -> Result<(), Box<dyn Error>> {
     let basis_samples = scene
         .reconstruction_basis
@@ -4411,7 +4464,10 @@ fn write_scene(
     let metadata = output.join("metadata");
     fs::create_dir_all(&rows)?;
     fs::create_dir_all(&metadata)?;
-    fs::write(output.join("scene.json"), scene.to_manifest_json_pretty()?)?;
+    fs::write(
+        output.join("scene.json"),
+        scene.to_manifest_json_pretty_with_binding_profile(capture_profile)?,
+    )?;
     let component_layout = scene.decoded_component_layout(vec![
         openjoc_scene::BaseFullBandChannel::FrontLeft,
         openjoc_scene::BaseFullBandChannel::FrontRight,
@@ -5607,12 +5663,27 @@ mod profile_name_tests {
     }
 
     #[test]
-    fn binaural_normalization_and_profiling_keep_the_binaural_render_path() {
-        for extra in [
-            &[][..],
-            &["--normalize-peak", "-10"],
-            &["--performance-report", "report.json"],
-            &["--backend", "partitioned"],
+    fn direct_binaural_effects_keep_the_session_and_explicit_backends_stay_separate() {
+        for (extra, embedded) in [
+            (&[][..], true),
+            (&["--normalize-peak", "-10"], true),
+            (&["--performance-report", "report.json"], true),
+            (
+                &[
+                    "--normalize-peak",
+                    "-10",
+                    "--performance-report",
+                    "report.json",
+                ],
+                true,
+            ),
+            (&["--backend", "partitioned"], false),
+            (
+                &["--backend", "partitioned", "--normalize-peak", "-10"],
+                false,
+            ),
+            (&["--topology", "topology.json"], false),
+            (&["--diagnostic-contribution", "base-only"], false),
         ] {
             let args = ["input.ec3", "--binaural", "--output", "out.wav"];
             let options = args
@@ -5624,7 +5695,9 @@ mod profile_name_tests {
             for mode in [None, Some("objects".as_ref()), Some("phase".as_ref())] {
                 assert_eq!(
                     use_embedded_render_session(&arguments, mode).unwrap(),
-                    extra.is_empty()
+                    embedded
+                        && !(cfg!(target_arch = "wasm32")
+                            && arguments.performance_report.is_some())
                 );
             }
         }
@@ -6036,10 +6109,10 @@ mod adm_transaction_tests {
                 "no hard links",
             ))
         };
-        super::publish_adm_no_replace(&staged, &output, unsupported).unwrap();
+        super::publish_no_replace(&staged, &output, unsupported).unwrap();
         assert_eq!(fs::read(&output).unwrap(), bytes);
         fs::write(&staged, b"replacement").unwrap();
-        let error = super::publish_adm_no_replace(&staged, &output, unsupported).unwrap_err();
+        let error = super::publish_no_replace(&staged, &output, unsupported).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&output).unwrap(), bytes);
         assert_eq!(fs::read(&staged).unwrap(), b"replacement");
@@ -6059,10 +6132,10 @@ mod adm_transaction_tests {
                 "no hard links",
             ))
         };
-        assert!(super::publish_adm_no_replace(&staged, &output, unsupported).is_err());
+        assert!(super::publish_no_replace(&staged, &output, unsupported).is_err());
         assert!(!output.exists());
         fs::write(&output, b"existing output").unwrap();
-        assert!(super::publish_adm_no_replace(&staged, &output, unsupported).is_err());
+        assert!(super::publish_no_replace(&staged, &output, unsupported).is_err());
         assert_eq!(fs::read(&output).unwrap(), b"existing output");
         fs::remove_dir_all(root).unwrap();
     }

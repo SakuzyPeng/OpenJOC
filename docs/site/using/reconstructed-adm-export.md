@@ -249,6 +249,15 @@ opaque raw3 payload, does not claim its full vendor meaning, and does not
 apply a raw3-specific spatial transform. The observed decoded OAMD position
 metadata is sufficient for the scoped bridge in this exact profile.
 
+For a resolved capture, `openjoc decode` records the programme-wide
+`decoded_joc_binding_profile` in `scene.json`. When exporting a scene
+directory, the CLI uses this optional label only for the report, never to
+grant a binding. Older captures, unrecognized labels and standalone
+`ObjectScene` JSON yield a `null` report profile: the object layout alone
+cannot distinguish these two carriers. This does not change the binding
+state or the audio. Re-export from the compressed source if the original
+profile is needed.
+
 Within the same programme/discontinuity epoch, the typed mapping is:
 
 ```text
@@ -272,9 +281,18 @@ Objects at neutral/static positions and records `unsupported_binding_reason`;
 strict export rejects. Unsupported dynamic properties such as inactive
 transitions, gain, extent, divergence, channel lock, and zones are not
 fabricated into ADM. For supported dynamic Objects, the Dolby profile
-`jumpPosition` transport uses `interpolationLength=0` on the first block and
-`250` samples on every subsequent block; this is a target ADM profile rule,
-not a copy of the source OAMD `ramp_duration` value.
+`jumpPosition` transport uses `interpolationLength="0"` on the first block.
+Later blocks use the duration of 250 samples serialized as decimal seconds:
+`0.005208` at 48 kHz and `0.002604` at 96 kHz. This is a target ADM profile
+rule, not a copy of the source OAMD `ramp_duration` value. Re-export older ADM
+BWFs that contain `interpolationLength="250"` in later blocks. This corrects
+the XML only; it does not change the PCM.
+
+Dynamic Object block `rtime` and `duration` use ADM `hh:mm:ss` timecodes with
+nine fractional digits. Durations are differences of rounded event boundaries,
+so consecutive blocks meet exactly. Re-export older dynamic files containing
+`rtime="PT0S"`: readers such as EBU EAR reject that syntax. This is separate
+from the decimal-seconds `interpolationLength` and the JSON report duration.
 
 The Dolby Atmos master profile does not allow a mono DirectSpeakers/LFE bed.
 When known Base LFE PCM is present, OpenJOC places it in the LFE position of the

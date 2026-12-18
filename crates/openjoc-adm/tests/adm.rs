@@ -175,7 +175,7 @@ fn admitted_binding_exports_dynamic_position_blocks_and_preserves_base_lfe() {
     assert!(
         first
             .xml
-            .contains("<jumpPosition interpolationLength=\"250\">1</jumpPosition>")
+            .contains("<jumpPosition interpolationLength=\"0.005208\">1</jumpPosition>")
     );
     assert!(first.xml.contains("<speakerLabel>RC_LFE</speakerLabel>"));
 
@@ -183,6 +183,69 @@ fn admitted_binding_exports_dynamic_position_blocks_and_preserves_base_lfe() {
     write_adm_bwf(&path, &admitted_scene(), AdmPolicy::Strict).expect("write bound ADM BWF");
     let summary = validate_adm_bwf(&path).expect("validate bound ADM BWF");
     assert_eq!(summary.channels, 21);
+    fs::remove_file(path).expect("remove test artifact");
+}
+
+#[test]
+fn dynamic_block_times_use_contiguous_adm_timecodes() {
+    for (rate, middle, last, end) in [
+        (
+            48_000,
+            "00:00:00.000041667",
+            "00:00:00.000041666",
+            "00:00:00.000083333",
+        ),
+        (
+            96_000,
+            "00:00:00.000020833",
+            "00:00:00.000020834",
+            "00:00:00.000041667",
+        ),
+    ] {
+        let mut scene = admitted_scene();
+        scene.sample_rate = rate;
+        let export = build_export(&scene, AdmPolicy::Strict).expect("build dynamic export");
+        let doc = roxmltree::Document::parse(&export.xml).expect("ADM XML");
+        let objects: Vec<_> = doc
+            .descendants()
+            .filter(|node| {
+                node.has_tag_name("audioBlockFormat") && node.attribute("rtime").is_some()
+            })
+            .collect();
+        assert_eq!(objects.len(), 30);
+        for pair in objects.chunks_exact(2) {
+            assert_eq!(pair[0].attribute("rtime"), Some("00:00:00.000000000"));
+            assert_eq!(pair[0].attribute("duration"), Some(middle));
+            assert_eq!(pair[1].attribute("rtime"), Some(middle));
+            assert_eq!(pair[1].attribute("duration"), Some(last));
+        }
+        let programme = doc
+            .descendants()
+            .find(|n| n.has_tag_name("audioProgramme"))
+            .unwrap();
+        assert_eq!(programme.attribute("end"), Some(end));
+    }
+}
+
+#[test]
+fn dynamic_jump_interpolation_uses_seconds_at_96_khz() {
+    let mut source = admitted_scene();
+    source.sample_rate = 96_000;
+    let export = build_export(&source, AdmPolicy::Strict).expect("build 96 kHz ADM");
+    assert_eq!(export.xml.matches("interpolationLength=\"0\"").count(), 15);
+    assert_eq!(
+        export
+            .xml
+            .matches("interpolationLength=\"0.002604\"")
+            .count(),
+        15
+    );
+
+    let path = temp_path("bound-dynamic-96khz");
+    write_adm_bwf(&path, &source, AdmPolicy::Strict).expect("write 96 kHz ADM BWF");
+    let summary = validate_adm_bwf(&path).expect("validate 96 kHz ADM BWF");
+    assert_eq!(summary.sample_rate, 96_000);
+    assert_eq!(summary.data_bytes, 252);
     fs::remove_file(path).expect("remove test artifact");
 }
 
