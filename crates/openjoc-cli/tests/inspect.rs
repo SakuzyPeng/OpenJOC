@@ -696,7 +696,7 @@ fn captured_adm_keeps_the_carrier_profile_without_guessing_for_legacy_scenes() {
         assert_eq!(report["decoded_joc_binding_profile"], profile);
         let (captured_wav, captured_report) = export(&capture, "captured");
         assert_eq!(captured_report["decoded_joc_binding_profile"], profile);
-        assert!(captured_wav == wav);
+        assert_eq!(captured_wav, wav);
 
         let path = capture.join("scene.json");
         let mut manifest: serde_json::Value =
@@ -714,7 +714,7 @@ fn captured_adm_keeps_the_carrier_profile_without_guessing_for_legacy_scenes() {
             Some(&serde_json::Value::Null)
         );
         assert_eq!(legacy["dynamic_metadata_exported"], true);
-        assert!(legacy_wav == wav);
+        assert_eq!(legacy_wav, wav);
 
         // A stored label is never evidence that an unresolved scene is bound.
         manifest["decoded_joc_binding_profile"] = stored;
