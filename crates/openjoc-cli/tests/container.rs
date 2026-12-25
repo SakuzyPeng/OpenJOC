@@ -175,7 +175,9 @@ fn external_fixture(case: &str) -> Option<(PathBuf, Vec<u8>)> {
                 "-f",
                 "lavfi",
                 "-i",
-                "sine=frequency=1000:sample_rate=48000:duration=0.096",
+                // Two and a half 32 ms frames leave room for encoder delay.
+                // FFmpeg 9.1 flushes a fourth packet with exactly 96 ms.
+                "sine=frequency=1000:sample_rate=48000:duration=0.080",
                 "-c:a",
                 "eac3",
                 "-b:a",
