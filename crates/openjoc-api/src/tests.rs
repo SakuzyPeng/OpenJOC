@@ -82,6 +82,61 @@ fn render_object_fixture(
     Ok(blocks.pop().unwrap().channels)
 }
 
+#[test]
+fn null_bed_preserves_only_the_independent_lfe_without_claiming_objects() {
+    // Original 16-slot V1.1.1 standard bed with all unity slot gains, and
+    // an idx3, 15-row, one-band JOC frame of zero coefficients at a splice.
+    let joc = [
+        103, 8, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let oamd = [
+        30, 25, 127, 194, 54, 0, 2, 33, 8, 66, 16, 132, 33, 8, 66, 16, 132,
+    ];
+    let (_, mut planes) = decoded_object_fixture(PHASE_OBJECT_FIXTURE);
+    for plane in [&mut planes.joc_input_pcm, &mut planes.compatibility_pcm] {
+        for ch in &mut plane.channels {
+            ch.fill(0.75);
+        }
+        plane.lfe.as_mut().unwrap()[123] = 0.125;
+    }
+    let mut decoder = PayloadDecoder::streaming_with_oamd_profile(
+        PayloadDecoderConfig {
+            reference_screen: None,
+            oamd: OamdDecoderConfig::default(),
+        },
+        OamdParseProfile::ObservedVendorCompat,
+    );
+    let frame = decoder
+        .decode_frame(JocFrameInput {
+            sample_rate: 48_000,
+            frame_index: 0,
+            downmix_pcm: &planes.joc_input_pcm.channels,
+            base_lfe_pcm: planes.compatibility_pcm.lfe.as_deref(),
+            joc_payload: &joc,
+            oamd_payload: &oamd,
+        })
+        .unwrap();
+    assert!(frame.is_null_spliced_standard_bed());
+    let layout = SpeakerLayout::from_preset(SpeakerLayoutPreset::for_name("7.1.4").unwrap());
+    let index = layout
+        .spatial()
+        .channels()
+        .iter()
+        .position(|c| c.lfe)
+        .unwrap();
+    let mut speaker =
+        SpeakerRenderer::new_with_linked_gain(layout, DownmixPolicy::Auto, None, false, true);
+    let channels = render_object_fixture(&mut speaker, &frame, &planes).unwrap();
+    for (n, ch) in channels.iter().enumerate() {
+        if n == index {
+            assert_eq!(ch, planes.joc_input_pcm.lfe.as_ref().unwrap());
+        } else {
+            assert!(ch.iter().all(|x| *x == 0.0));
+        }
+    }
+    assert!(!speaker.render_decoded_objects);
+}
+
 fn activate_object(frame: &mut DecodedPayloadFrame, row: usize, x: f64, y: f64, z: f64) {
     let OamdElement::Objects(element) = &mut frame.oamd.elements[0].element else {
         panic!("expected object updates");
@@ -164,13 +219,10 @@ fn default_speakers_route_positioned_rows_to_wide_and_height_channels() {
     }
 }
 
-// Model an assembled LFE absent from I0 at the decoded-plane boundary.
-// Keep all fifteen point updates active to exercise causal admission.
-fn dependent_lfe_fixture(bytes: &[u8]) -> (DecodedPayloadFrame, DecodedJocAccessUnitPcm) {
-    let (mut frame, mut planes) = decoded_object_fixture(bytes);
+// Fully populated carrier-local point updates, independent of semantic binding.
+fn unbound_point_fixture(bytes: &[u8]) -> (DecodedPayloadFrame, DecodedJocAccessUnitPcm) {
+    let (mut frame, planes) = decoded_object_fixture(bytes);
     frame.decoded_joc_binding = None;
-    planes.compatibility_pcm.lfe = None;
-    planes.compatibility_pcm.lfe_location = None;
     let OamdElement::Objects(element) = &mut frame.oamd.elements[0].element else {
         panic!("expected point updates");
     };
@@ -180,6 +232,14 @@ fn dependent_lfe_fixture(bytes: &[u8]) -> (DecodedPayloadFrame, DecodedJocAccess
         updates[0].basic.gain = openjoc_oamd::Gain::Decibels(0);
     }
     assert!(flat7_speaker::point_event(&frame, None).is_some());
+    (frame, planes)
+}
+
+// Model an assembled LFE absent from I0 at the decoded-plane boundary.
+fn dependent_lfe_fixture(bytes: &[u8]) -> (DecodedPayloadFrame, DecodedJocAccessUnitPcm) {
+    let (frame, mut planes) = unbound_point_fixture(bytes);
+    planes.compatibility_pcm.lfe = None;
+    planes.compatibility_pcm.lfe_location = None;
     (frame, planes)
 }
 
@@ -679,6 +739,230 @@ fn decoded_objects_admit_the_complete_flat7_point_presentation_without_a_common_
         render_object_stereo(&frame, &planes),
         Err(OpenJocError::Unsupported(_))
     ));
+}
+
+#[test]
+fn automatic_phase_points_do_not_add_the_carrier_to_reconstructed_speakers() {
+    let (mut frame, mut planes) = unbound_point_fixture(PHASE_OBJECT_FIXTURE);
+    activate_object(&mut frame, 0, 0.0, 0.0, 0.0);
+    activate_object(&mut frame, 1, 1.0, 0.0, 1.0);
+    frame.decoded.reconstruction_basis.rows[0].fill(0.125);
+    frame.decoded.reconstruction_basis.rows[1].fill(0.25);
+    planes.joc_input_pcm.lfe.as_mut().unwrap().fill(-0.0625);
+    let render = |frame: &DecodedPayloadFrame, planes: &DecodedJocAccessUnitPcm| {
+        let mut renderer = SpeakerRenderer::new_with_linked_gain(
+            SpeakerLayout::preset("7.1.4").unwrap(),
+            DownmixPolicy::Auto,
+            None,
+            false,
+            true,
+        );
+        renderer.panning_policy = speaker::SpeakerPanning::Automatic;
+        render_object_fixture(&mut renderer, frame, planes).unwrap()
+    };
+    let rows_only = render(&frame, &planes);
+    assert!(rows_only[0].iter().any(|x| *x > 0.0));
+    assert!(rows_only[9].iter().any(|x| *x > 0.0));
+    assert!(rows_only[3].contains(&-0.0625));
+    for channel in &mut planes.joc_input_pcm.channels {
+        channel.fill(0.125);
+    }
+    assert!(
+        render(&frame, &planes) == rows_only,
+        "duplicated full-band carrier"
+    );
+    // An incomplete point presentation has no new admission. Keep its carrier.
+    let OamdElement::Objects(element) = &mut frame.oamd.elements[0].element else {
+        unreachable!()
+    };
+    element.objects[2][0].active = false;
+    let with_carrier = render(&frame, &planes);
+    for channel in &mut planes.joc_input_pcm.channels {
+        channel.fill(0.0);
+    }
+    assert_ne!(render(&frame, &planes)[0], with_carrier[0]);
+}
+
+#[test]
+fn automatic_phase_point_ownership_is_scoped_to_admitted_access_units() {
+    let (prototype, mut planes) = unbound_point_fixture(PHASE_OBJECT_FIXTURE);
+    planes.joc_input_pcm.channels[0].fill(0.125);
+    let mut renderer = SpeakerRenderer::new_with_linked_gain(
+        SpeakerLayout::preset("7.1.4").unwrap(),
+        DownmixPolicy::Auto,
+        None,
+        false,
+        true,
+    );
+    renderer.panning_policy = speaker::SpeakerPanning::Automatic;
+    // Metadata at the start, inherited, explicitly incomplete, then an
+    // unchanged incomplete state. A later first valid point must not lend
+    // ownership to earlier samples of its AU.
+    let mut blocks = Vec::new();
+    for (index, event) in ["full", "hold", "partial", "hold", "delayed", "full", "hold"]
+        .iter()
+        .enumerate()
+    {
+        let mut frame = prototype.clone();
+        frame.frame_index = index as u64;
+        frame.sample_range.start_sample = index as u64 * 1536;
+        frame.sample_range.end_sample = frame.sample_range.start_sample + 1536;
+        frame.decoded.state_reset = index == 0;
+        if *event == "hold" {
+            frame.oamd.elements.clear();
+        } else {
+            let OamdElement::Objects(e) = &mut frame.oamd.elements[0].element else {
+                unreachable!()
+            };
+            if *event == "partial" {
+                e.objects[1][0].active = false;
+            }
+            if *event == "delayed" {
+                e.timing.blocks[0].start_sample = 128;
+            }
+        }
+        blocks.extend(
+            renderer
+                .render_frame_aligned(&frame, &planes, None)
+                .unwrap(),
+        );
+    }
+    let tail = ReconstructionBasis {
+        rows: vec![
+            vec![0.0; renderer.qmf_latency_samples()];
+            prototype.decoded.reconstruction_basis.rows.len()
+        ],
+    };
+    blocks.extend(renderer.finish_with_reconstruction_tail(&tail).unwrap());
+    assert_eq!(blocks.len(), 7);
+    for (block, carrier) in blocks
+        .iter()
+        .zip([false, false, true, true, true, false, false])
+    {
+        assert_eq!(
+            block.channels[0][64] != 0.0,
+            carrier,
+            "sample {}",
+            block.logical_start_sample + 64
+        );
+    }
+}
+
+#[test]
+fn legacy_flat7_height_target_uses_spatial_rendering() {
+    let (frame, planes) = decoded_object_fixture(include_bytes!(
+        "../tests/fixtures/admission/legacy-flat7x.ec3"
+    ));
+    for (position, target) in [
+        ((0.0, 0.0), "TFL"),
+        ((1.0, 0.0), "TFR"),
+        ((0.0, 1.0), "TBL"),
+        ((1.0, 1.0), "TBR"),
+    ] {
+        let mut frame = frame.clone();
+        frame.decoded_joc_binding = None;
+        let OamdElement::Objects(element) = &mut frame.oamd.elements[0].element else {
+            panic!("expected Flat7 object metadata");
+        };
+        element.timing.blocks[0].ramp_duration = 1536;
+        for updates in &mut element.objects {
+            updates[0].active = true;
+            updates[0].basic.gain = openjoc_oamd::Gain::Decibels(0);
+        }
+        activate_object(&mut frame, 0, position.0, position.1, 1.0);
+        frame.decoded.reconstruction_basis.rows[0].fill(0.25);
+
+        let layout = SpeakerLayout::from_preset(SpeakerLayoutPreset::for_name("7.1.4").unwrap());
+        let target_index = layout
+            .spatial()
+            .channels()
+            .iter()
+            .position(|channel| channel.identity == target)
+            .unwrap();
+        let mut renderer =
+            SpeakerRenderer::new_with_linked_gain(layout, DownmixPolicy::Auto, None, false, true);
+        renderer.panning_policy = speaker::SpeakerPanning::Legacy;
+        let channels = render_object_fixture(&mut renderer, &frame, &planes).unwrap();
+        let peak = channels[target_index]
+            .iter()
+            .map(|sample| sample.abs())
+            .fold(0.0, f64::max);
+        assert!(peak > 0.0, "{target} must not be unconditionally silent");
+    }
+}
+
+#[test]
+fn system_h_flat7_routes_height_and_independent_lfe_through_spatial_rendering() {
+    let (mut frame, mut planes) = unbound_point_fixture(include_bytes!(
+        "../tests/fixtures/admission/legacy-flat7x.ec3"
+    ));
+    assert!(frame.uses_flat7_qmf());
+    for row in &mut frame.decoded.reconstruction_basis.rows {
+        row.fill(0.0);
+    }
+    let layout = SpeakerLayout::preset("22.2").unwrap();
+    let labels = layout.spatial().channels();
+    let lfe_outputs = ["LFE1", "LFE2"].map(|name| {
+        labels
+            .iter()
+            .position(|channel| channel.identity == name)
+            .unwrap()
+    });
+    let height_outputs = labels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ch)| ch.identity.starts_with("Tp").then_some(i))
+        .collect::<Vec<_>>();
+    assert_eq!(height_outputs.len(), 9);
+    planes.joc_input_pcm.lfe.as_mut().unwrap()[10..40].fill(0.125);
+    planes.compatibility_pcm.lfe.as_mut().unwrap()[10..40].fill(0.125);
+
+    for policy in [
+        speaker::SpeakerPanning::Legacy,
+        speaker::SpeakerPanning::Phase,
+        speaker::SpeakerPanning::Automatic,
+    ] {
+        for with_height in [true, false] {
+            activate_object(&mut frame, 0, 0.0, 0.0, 1.0);
+            frame.decoded.reconstruction_basis.rows[0][100..1400].fill(if with_height {
+                0.25
+            } else {
+                0.0
+            });
+            let mut renderer = SpeakerRenderer::new_with_linked_gain(
+                layout.clone(),
+                DownmixPolicy::Auto,
+                None,
+                false,
+                true,
+            );
+            renderer.panning_policy = policy;
+            let channels = render_object_fixture(&mut renderer, &frame, &planes).unwrap();
+            assert_eq!(channels.len(), 24);
+            assert!(channels.iter().all(|c| c.len() == 1536));
+            let height_present = height_outputs
+                .iter()
+                .any(|&i| channels[i].iter().any(|x| x.abs() > 0.0));
+            assert_eq!(
+                height_present, with_height,
+                "System H height projection with {policy:?}"
+            );
+            for i in lfe_outputs {
+                assert_eq!(
+                    &channels[i][10..40],
+                    &[0.125; 30],
+                    "independent LFE at source samples"
+                );
+                assert!(
+                    channels[i][..10]
+                        .iter()
+                        .chain(&channels[i][40..])
+                        .all(|x| *x == 0.0)
+                );
+            }
+            assert!(renderer.flat7_point.is_none());
+        }
+    }
 }
 
 fn binaural_probe_frame(channels: usize, count: usize, start: u64) -> RenderedBlock {

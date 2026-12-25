@@ -489,3 +489,207 @@ fn explicit_vendor_profile_retains_opaque_trim_and_keeps_joc_chain_separate() {
     assert_eq!(frame.joc.header.object_count, 1);
     assert!(vendor.finish().is_ok());
 }
+
+// Original, bit-written 16-slot bed: 15 full-band essences and one independent LFE.
+fn standard_bed_splice(sequence: u16, live: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut j = Vec::new();
+    for (n, w) in [
+        (3, 3),
+        (14, 6),
+        (0, 3),
+        (4, 3),
+        (0, 5),
+        (u64::from(sequence), 10),
+    ] {
+        push(&mut j, n, w);
+    }
+    for _ in 0..15 {
+        push(&mut j, 1, 1);
+        push(&mut j, 0, 7);
+    } // one band, smooth full coarse
+    for i in 0..75 {
+        if live && i == 0 {
+            push(&mut j, 3, 2);
+        } else {
+            push(&mut j, 0, 1);
+        } // generic table symbols 1 / 0
+    }
+    let mut o = Vec::new();
+    for (n, w) in [
+        (0, 2),
+        (15, 5),
+        (0, 1),
+        (1, 4),
+        (9, 4),
+        (511, 10),
+        (0, 1),
+        (1, 4),
+        (1, 4),
+        (11, 4),
+        (0, 1),
+    ] {
+        push(&mut o, n, w);
+    }
+    push(&mut o, 0, 14);
+    push(&mut o, 1, 1); // discard flag, offset and reserved-data-absent
+    for _ in 0..16 {
+        push(&mut o, 2, 5);
+    } // active, unity, default priority, no extension
+    push(&mut o, 0, 1); // element boundary
+    (pack(j), pack(o))
+}
+
+#[test]
+fn streaming_splice_admits_only_an_explicit_null_bed_without_claiming_a_binding() {
+    let (null, bed) = standard_bed_splice(0, false);
+    let (live, _) = standard_bed_splice(0, true);
+    let (not_a_splice, _) = standard_bed_splice(2, false);
+    let c = PayloadDecoderConfig {
+        reference_screen: None,
+        oamd: OamdDecoderConfig::default(),
+    };
+    let mut decoder =
+        PayloadDecoder::streaming_with_oamd_profile(c, OamdParseProfile::ObservedVendorCompat);
+    let active_downmix = vec![vec![0.25; 1536]; 5];
+    let silent_downmix = vec![vec![0.0; 1536]; 5];
+    let lfe = vec![0.375; 1536];
+    let frame = |idx, j, o, pcm| JocFrameInput {
+        sample_rate: 48_000,
+        frame_index: idx,
+        joc_payload: j,
+        oamd_payload: o,
+        downmix_pcm: pcm,
+        base_lfe_pcm: Some(&lfe),
+    };
+    let old_j = absent_joc_payload(1);
+    let old_o = inactive_oamd_payload();
+    decoder
+        .decode_frame(frame(0, &old_j, &old_o, &active_downmix))
+        .unwrap();
+    // Zero output from zero input is not a proof of a zero matrix.
+    let err = decoder
+        .decode_frame(frame(1, &live, &bed, &silent_downmix))
+        .unwrap_err();
+    assert!(
+        matches!(err, PayloadDecodeError::ProgrammeLayout(_)),
+        "{err}"
+    );
+    assert!(matches!(
+        decoder.decode_frame(frame(1, &not_a_splice, &bed, &active_downmix)),
+        Err(PayloadDecodeError::ProgrammeLayout(_))
+    ));
+    for i in 1..=2 {
+        let f = decoder
+            .decode_frame(frame(i, &null, &bed, &active_downmix))
+            .unwrap();
+        assert!(f.is_null_spliced_standard_bed() && f.admitted_decoded_joc_binding().is_none());
+        let mut residue = f.clone();
+        residue.decoded.reconstruction_basis.rows[0][0] = f64::MIN_POSITIVE;
+        assert!(!residue.is_null_spliced_standard_bed());
+        let mut residue = f.clone();
+        residue.decoded.quadrature_basis.rows[0][0] = f64::MIN_POSITIVE;
+        assert!(!residue.is_null_spliced_standard_bed());
+        let mut no_reset = f.clone();
+        no_reset.decoded.state_reset = false;
+        assert!(!no_reset.is_null_spliced_standard_bed());
+        assert_eq!(f.sample_range.start_sample, i * 1536);
+        assert!(
+            f.decoded
+                .reconstruction_basis
+                .rows
+                .iter()
+                .flatten()
+                .all(|x| *x == 0.0)
+        );
+    }
+    let resume_j = absent_joc_payload(0);
+    decoder
+        .decode_frame(frame(3, &resume_j, &old_o, &active_downmix))
+        .unwrap();
+    let summary = decoder.finish_streaming().unwrap();
+    assert_eq!(summary.frames, 4);
+    assert_eq!(summary.duration_samples, 6144);
+    let mut captured = PayloadDecoder::with_oamd_profile(c, OamdParseProfile::ObservedVendorCompat);
+    assert!(matches!(
+        captured.decode_frame(frame(0, &null, &bed, &active_downmix)),
+        Err(PayloadDecodeError::ProgrammeLayout(_))
+    ));
+}
+
+#[test]
+fn explicit_splice_tail_preserves_the_outgoing_clip_gain() {
+    // One valid full-coarse matrix with a nonzero first coefficient. These
+    // are actual parsed JOC payloads; the PCM is a numerical codec input,
+    // not a rendered speaker signal. Inactive OAMD here exercises raw row
+    // reconstruction without making any semantic object-audio claim.
+    let joc = |sequence: u16, clip_x: u8, present: bool| {
+        let mut bits = Vec::new();
+        for (value, width) in [
+            (0, 3),
+            (0, 6),
+            (0, 3),
+            (u64::from(clip_x), 3),
+            (0, 5),
+            (u64::from(sequence), 10),
+            (u64::from(present), 1),
+        ] {
+            push(&mut bits, value, width);
+        }
+        if present {
+            push(&mut bits, 0, 7); // one-band full coarse smooth matrix
+            push(&mut bits, 3, 2); // Huffman symbol 1
+            for _ in 1..5 {
+                push(&mut bits, 0, 1); // Huffman symbol 0
+            }
+        }
+        pack(bits)
+    };
+    let config = PayloadDecoderConfig {
+        reference_screen: None,
+        oamd: OamdDecoderConfig::default(),
+    };
+    let oamd = inactive_oamd_payload();
+    let mut input = vec![vec![0.0; 1536]; 5];
+    input[0][1535] = 0.125;
+    let silence = vec![vec![0.0; 1536]; 5];
+    for (old_gain, new_gain) in [(3, 5), (5, 3), (4, 3)] {
+        let first = joc(0, old_gain, true);
+        let continued = joc(1, old_gain, false);
+        let spliced = joc(0, new_gain, true);
+        let frame = |idx, payload, pcm| JocFrameInput {
+            sample_rate: 48_000,
+            frame_index: idx,
+            downmix_pcm: pcm,
+            base_lfe_pcm: None,
+            joc_payload: payload,
+            oamd_payload: &oamd,
+        };
+        let mut reference = PayloadDecoder::streaming(config);
+        reference.decode_frame(frame(0, &first, &input)).unwrap();
+        let reference = reference
+            .decode_frame(frame(1, &continued, &silence))
+            .unwrap();
+        let expected = &reference.decoded.reconstruction_basis.rows[0];
+        let mut eof = PayloadDecoder::streaming(config);
+        eof.decode_frame(frame(0, &first, &input)).unwrap();
+        let (summary, eof_tail) = eof.finish_streaming_with_reconstruction_tail().unwrap();
+        assert_eq!(summary.duration_samples, 1536);
+        let mut joined = PayloadDecoder::streaming(config);
+        joined.decode_frame(frame(0, &first, &input)).unwrap();
+        let next = joined.decode_frame(frame(1, &spliced, &input)).unwrap();
+        assert!(next.decoded.state_reset);
+        assert_eq!(next.sample_range.start_sample, 1536);
+        let tail = joined
+            .take_splice_reconstruction_tail()
+            .expect("old epoch tail");
+        assert!(joined.take_splice_reconstruction_tail().is_none());
+        assert_eq!(tail, eof_tail);
+        assert!(tail.rows[0].iter().any(|sample| *sample != 0.0));
+        assert!(
+            tail.rows[0]
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+}

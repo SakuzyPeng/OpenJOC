@@ -1,5 +1,6 @@
 // pattern: Imperative Shell
 
+mod adm_peak;
 mod banner;
 #[cfg(test)]
 mod comparison;
@@ -39,7 +40,7 @@ use openjoc_emdf::{JocProfileDeviation, JocValidationProfile};
 use openjoc_ffmpeg::{
     FfmpegDecoder, JocClassification, JocClassifier, PacketRef, Rational, ReceiveOutcome,
 };
-use openjoc_joc::ReconstructionBasis;
+use openjoc_joc::{ReconstructionBasis, ReconstructionOutputTimeline};
 use openjoc_oamd::{OamdDecoderConfig, OamdError, OamdParseProfile, Position3, ReferenceScreen};
 use openjoc_scene::{
     DecodedJocBindingProfile, JocFrameInput, MetadataObject, MetadataUpdate, ObjectScene,
@@ -64,7 +65,7 @@ use std::{
 };
 use terminal::TerminalCapabilities;
 
-const USAGE: &str = "usage: openjoc --version\n       openjoc inspect FILE [--json] [--aus] [--objects] [--emdf] [--verbose] [--au-range START:END] [--trim-config-count N]\n       openjoc decode FILE -o DIR [--downmix FILE | --internal-base] [--streaming] [--internal-base-policy current-default|codec-core] [--drc disabled|line|rf|custom] [--drc-boost 0..=100 --drc-cut 0..=100] [--validation-profile auto|etsi-strict|observed-vendor-compat] [--trim-config-count N] [--output-format f32|f64]\n       openjoc export-positions INPUT.ec3 -o FILE [--format jsonl|csv] [--overwrite]\n       openjoc export-adm INPUT -o OUTPUT.wav|OUTPUT.bw64 [--adm-policy best-effort|strict] [--no-progress] [--overwrite]\n       openjoc validate-adm FILE [--json]\n       openjoc sofa inspect FILE [--json]\n       openjoc render-scene SCENE --binaural-sofa FILE --output DIR --backend direct|partitioned [--partition-size N] [--block-size N] [--json]\n       openjoc render-joc FILE (--layout PRESET | --layout-file CUSTOM.json) --output OUTPUT.wav|OUTPUT.caf [--downmix auto|loro|ltrt] [--dialnorm default|digital|analog] [--normalize-peak TARGET_DBFS] [--binaural-sofa HRTF.sofa --backend direct|partitioned --partition-size N --lfe-policy exclude|equal-power-dual-mono] [--validation-profile auto|etsi-strict|observed-vendor-compat] [--trim-config-count N] [--internal-base-policy current-default|codec-core] [--drc disabled|line|rf|custom] [--drc-boost 0..=100 --drc-cut 0..=100] [--output-format f32|f64] [--diagnostic-contribution full|base-only|reconstruction-only] [--no-progress] [--performance-report FILE.json] [--overwrite]\n       openjoc diagnose-tools FILE --vector-id ID --json OUTPUT\n       openjoc census [MANIFEST] -o DIR\n       openjoc diagnose-oamd FILE [-o DIR] [--access-unit N | --au START..END | --all-access-units] [--trim-config-count N] [--diff-payload-11] [--warp-hypotheses] [--adm-reference PATH] [--json PATH] [--force]\n       openjoc decode-payload --downmix FILE --joc FILE --oamd FILE -o DIR [--validation-profile auto|etsi-strict|observed-vendor-compat] [--output-format f32|f64] [--trim-config-count N] [--screen-origin-x X --screen-origin-y Y --screen-origin-z Z --screen-width W --screen-height H]";
+const USAGE: &str = "usage: openjoc --version\n       openjoc inspect FILE [--json] [--aus] [--objects] [--emdf] [--verbose] [--au-range START:END] [--trim-config-count N]\n       openjoc decode FILE -o DIR [--downmix FILE | --internal-base] [--streaming] [--internal-base-policy current-default|codec-core] [--drc disabled|line|rf|custom] [--drc-boost 0..=100 --drc-cut 0..=100] [--validation-profile auto|etsi-strict|observed-vendor-compat] [--trim-config-count N] [--output-format f32|f64]\n       openjoc export-positions INPUT.ec3 -o FILE [--format jsonl|csv] [--overwrite]\n       openjoc export-adm INPUT -o OUTPUT.wav|OUTPUT.bw64 [--adm-policy best-effort|strict] [--normalize-peak TARGET_DBFS] [--no-progress] [--overwrite]\n       openjoc validate-adm FILE [--json]\n       openjoc sofa inspect FILE [--json]\n       openjoc render-scene SCENE --binaural-sofa FILE --output DIR --backend direct|partitioned [--partition-size N] [--block-size N] [--json]\n       openjoc render-joc FILE (--layout PRESET | --layout-file CUSTOM.json) --output OUTPUT.wav|OUTPUT.caf [--downmix auto|loro|ltrt] [--dialnorm default|digital|analog] [--normalize-peak TARGET_DBFS] [--binaural-sofa HRTF.sofa --backend direct|partitioned --partition-size N --lfe-policy exclude|equal-power-dual-mono] [--validation-profile auto|etsi-strict|observed-vendor-compat] [--trim-config-count N] [--internal-base-policy current-default|codec-core] [--drc disabled|line|rf|custom] [--drc-boost 0..=100 --drc-cut 0..=100] [--output-format f32|f64] [--diagnostic-contribution full|base-only|reconstruction-only] [--no-progress] [--performance-report FILE.json] [--overwrite]\n       openjoc diagnose-tools FILE --vector-id ID --json OUTPUT\n       openjoc census [MANIFEST] -o DIR\n       openjoc diagnose-oamd FILE [-o DIR] [--access-unit N | --au START..END | --all-access-units] [--trim-config-count N] [--diff-payload-11] [--warp-hypotheses] [--adm-reference PATH] [--json PATH] [--force]\n       openjoc decode-payload --downmix FILE --joc FILE --oamd FILE -o DIR [--validation-profile auto|etsi-strict|observed-vendor-compat] [--output-format f32|f64] [--trim-config-count N] [--screen-origin-x X --screen-origin-y Y --screen-origin-z Z --screen-width W --screen-height H]";
 
 // Capture diagnostics are deliberately bounded. Full sample arrays belong in
 // the explicit row WAV artifacts; per-frame Debug output must never duplicate
@@ -133,7 +134,7 @@ fn main() -> ExitCode {
             eprintln!("openjoc[{}]: {error}", category.as_str());
             if category == CliErrorCategory::OutputRange {
                 eprintln!(
-                    "hint: reconstructed PCM exceeds the ADM PCM24 storage range; no clipping or normalization was applied. Use render-joc WAV/CAF for floating-point speaker or binaural output."
+                    "hint: reconstructed PCM exceeds the ADM PCM24 storage range; no clipping or normalization was applied. Use render-joc WAV/CAF for floating-point speaker or binaural output. To keep the ADM object tracks, retry export-adm with --normalize-peak 0."
                 );
             }
             if category == CliErrorCategory::ProfileRejection {
@@ -302,8 +303,8 @@ fn append_help(output: &mut String, color: bool) -> Result<(), std::fmt::Error> 
     ));
     append_heading(output, "OUTPUT CONTRACT", color)?;
     output.push_str(concat!(
-        "  capture decode writes a metadata-only scene manifest, a truthful decoded-component manifest, and diagnostic ReconstructionBasis row WAVs\n",
-        "  streaming decode writes bounded component WAVs, internal-base diagnostics, and a summary; it does not capture ObjectScene\n",
+        "  capture decode requires a single fixed-topology scene and writes a metadata-only scene manifest, component manifest, and diagnostic ReconstructionBasis row WAVs\n",
+        "  streaming decode writes bounded fixed-row component WAVs, internal-base diagnostics, and a summary; it does not capture ObjectScene\n",
         "  ReconstructionBasis rows are not authored-object PCM; within the admitted carrier scope they are decoded JOC output-object PCM; authored identity remains unresolved\n",
         "\n",
     ));
@@ -335,16 +336,19 @@ fn print_command_help(command: &str) -> Result<(), Box<dyn Error>> {
             "       [--internal-base-policy current-default|codec-core]\n",
             "       [--drc disabled|line|rf|custom] [--drc-boost 0..=100 --drc-cut 0..=100]\n",
             "       [--trim-config-count N] [--output-format f32|f64]\n\n",
-            "Capture mode writes a metadata-only scene plus diagnostic ReconstructionBasis rows.\n",
+            "Capture mode requires a single fixed-topology scene and writes a metadata-only scene manifest plus diagnostic ReconstructionBasis rows.\n",
             "--drc applies encoded E-AC-3 dynamic-range metadata; it is not volume normalization, a limiter, or a signal-level compressor.\n",
             "--streaming requires --internal-base, accepts raw EC3 or seekable ordinary ISO BMFF,\n",
-            "and writes bounded component WAVs, internal-base diagnostics, and a summary without ObjectScene capture.\n",
+            "and writes bounded fixed-row component WAVs, internal-base diagnostics, and a summary without ObjectScene capture.\n",
+            "For supported changing-topology streams, render-joc and direct export-adm do not require a retained ObjectScene.\n",
+            "Capture and streaming publish the output directory only after successful completion.\n",
             "Rows are not authored-object PCM. Within the admitted carrier scope they are decoded JOC output-object PCM. AUTO reports strict status and any compatibility selection; explicit ETSI_STRICT never falls back; it is never downgraded.\n",
         ),
         "export-adm" => concat!(
-            "usage: openjoc export-adm <INPUT|SCENE_DIR> -o <OUTPUT.wav|OUTPUT.bw64> [--adm-policy best-effort|strict] [--no-progress] [--overwrite]\n\n",
+            "usage: openjoc export-adm <INPUT|SCENE_DIR> -o <OUTPUT.wav|OUTPUT.bw64> [--adm-policy best-effort|strict] [--normalize-peak TARGET_DBFS] [--no-progress] [--overwrite]\n\n",
             "Exports a reconstructed RIFF/RF64 ADM BWF interoperability representation. It does not and cannot recover the original ADM master.\n",
             "Compressed EC3/MP4 input uses production-scale bounded-memory streaming; explicit JSON/scene-directory inputs retain their diagnostic in-memory model.\n",
+            "--normalize-peak TARGET_DBFS (-120 to 0) measures the entire programme and only attenuates: one common gain for all rows and Base LFE, never clips or boosts. Compressed input measures peak during its full decode preflight. Default: reject out-of-range PCM.\n",
             "Existing audio or adjacent .adm-report.json files require --overwrite; .wav and .bw64 with the same stem share that report.\n",
             "When the scene's audio-to-spatial-metadata binding is unresolved, best-effort emits neutral reconstructed signals and records the omission; strict rejects.\n",
         ),
@@ -435,6 +439,7 @@ fn export_adm(arguments: &[String], terminal: TerminalCapabilities) -> Result<()
     let mut input = None;
     let mut output = None;
     let mut policy = AdmPolicy::BestEffort;
+    let mut normalize_peak = None;
     let mut overwrite = false;
     let mut no_progress = false;
     let mut index = 0;
@@ -443,6 +448,25 @@ fn export_adm(arguments: &[String], terminal: TerminalCapabilities) -> Result<()
             "-o" | "--output" => {
                 index += 1;
                 output = arguments.get(index).map(PathBuf::from);
+            }
+            "--normalize-peak" => {
+                if normalize_peak.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--normalize-peak may be supplied only once",
+                    )
+                    .into());
+                }
+                index += 1;
+                let value = arguments.get(index).ok_or_else(usage_error)?;
+                normalize_peak = Some(joc_render::PeakNormalization::new(
+                    value.parse::<f64>().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid --normalize-peak dBFS target",
+                        )
+                    })?,
+                )?);
             }
             "--adm-policy" => {
                 index += 1;
@@ -498,33 +522,84 @@ fn export_adm(arguments: &[String], terminal: TerminalCapabilities) -> Result<()
             .extension()
             .is_some_and(|extension| extension == "json")
         {
-            Some((ObjectScene::from_json(&fs::read_to_string(&input)?)?, None))
+            Some((
+                ObjectScene::from_json(&fs::read_to_string(&input)?)?,
+                None,
+                "provided_scene_samples",
+            ))
         } else {
             None
         };
-        let (report, streaming_stats) = if let Some((scene, profile)) = scene {
-            let mut report = write_adm_bwf(&output_stage, &scene, policy)?;
-            // The scene writer checks the structural mapping, not the original
-            // carrier. A label can describe an admitted mapping, never grant one.
-            report.decoded_joc_binding_profile = report.decoded_joc_binding_profile.and(profile);
-            (report, None)
-        } else {
-            let kind = compressed_input_kind(&input)?;
-            let result = stream_compressed_adm(
-                &input,
-                kind,
-                &output_stage,
-                policy,
-                progress_enabled,
-                terminal.width,
-            )?;
-            (result.0, Some(result.1))
-        };
+        let (report, streaming_stats, adjustment, source_epochs, pcm_domain) =
+            if let Some((scene, profile, pcm_domain)) = scene {
+                let (mut report, adjustment) = if let Some(target) = normalize_peak {
+                    let plan = AdmExportPlan::from_scene(&scene, policy)?;
+                    let rows = &scene
+                        .reconstruction_basis
+                        .as_ref()
+                        .ok_or(AdmError::NoReconstructionSignals)?
+                        .rows;
+                    let lfe = scene.base_lfe_pcm.as_deref();
+                    let mut peak = 0.0;
+                    adm_peak::observe_peak(&mut peak, rows, lfe, 0)?;
+                    let adjustment = adm_peak::Attenuation::new(target, peak);
+                    let mut writer = StreamingAdmWriter::with_pcm_gain(
+                        fs::File::create(&output_stage)?,
+                        plan,
+                        adjustment.gain_linear,
+                    )?;
+                    writer.write_pcm(rows, lfe)?;
+                    (writer.finish()?.1, Some(adjustment))
+                } else {
+                    (write_adm_bwf(&output_stage, &scene, policy)?, None)
+                };
+                // The scene writer checks the structural mapping, not the original
+                // carrier. A label can describe an admitted mapping, never grant one.
+                report.decoded_joc_binding_profile =
+                    report.decoded_joc_binding_profile.and(profile);
+                (report, None, adjustment, None, pcm_domain)
+            } else {
+                let kind = compressed_input_kind(&input)?;
+                let result = stream_compressed_adm(
+                    &input,
+                    kind,
+                    &output_stage,
+                    policy,
+                    normalize_peak,
+                    progress_enabled,
+                    terminal.width,
+                )?;
+                (
+                    result.0,
+                    Some(result.1),
+                    result.2,
+                    Some(result.3),
+                    "source_aligned",
+                )
+            };
         if progress_enabled {
             eprintln!("Validating ADM BWF...");
         }
         let validation = validate_adm_bwf(&output_stage)?;
-        fs::write(&report_stage, serde_json::to_vec_pretty(&report)?)?;
+        if let Some(applied) = adjustment {
+            if report.pcm_headroom_census.as_ref().map(|c| c.peak_abs)
+                != Some(applied.input_sample_peak)
+            {
+                return Err(io::Error::other(
+                    "ADM source peak changed between measurement and export",
+                )
+                .into());
+            }
+        }
+        fs::write(
+            &report_stage,
+            serde_json::to_vec_pretty(&adm_peak::ExportReport {
+                report: &report,
+                peak_attenuation: adjustment,
+                source_reconstruction_epochs: source_epochs.as_deref(),
+                reconstruction_pcm_time_domain: Some(pcm_domain),
+            })?,
+        )?;
         commit_adm_pair(
             &output_stage,
             &output,
@@ -592,14 +667,22 @@ fn open_compressed_adm_reader(
     }
 }
 
+type CompressedAdmExport = (
+    openjoc_adm::AdmExportReport,
+    AdmStreamingStats,
+    Option<adm_peak::Attenuation>,
+    Vec<openjoc_adm::AdmSourceEpochReport>,
+);
+
 fn stream_compressed_adm(
     input: &Path,
     kind: InputMediaKind,
     output_stage: &Path,
     policy: AdmPolicy,
+    normalize_peak: Option<joc_render::PeakNormalization>,
     progress_enabled: bool,
     terminal_width: Option<u16>,
-) -> Result<(openjoc_adm::AdmExportReport, AdmStreamingStats), Box<dyn Error>> {
+) -> Result<CompressedAdmExport, Box<dyn Error>> {
     if progress_enabled {
         eprintln!("Analyzing JOC stream...");
     }
@@ -608,46 +691,53 @@ fn stream_compressed_adm(
         oamd: OamdDecoderConfig::with_trim_configuration_count(None),
     };
     let dither = deterministic_dither_values();
-    let base_policy = InternalBasePolicy::CurrentDefault;
-    let preflight = eac3_decode::preflight_adm_reader(
+    // The actual bounded reconstruction pass, not a syntax-only claim,
+    // proves every source epoch and consumes its exact EOF/splice tail.
+    let mut peak = 0.0;
+    let mut peak_error = None;
+    let preflight = eac3_decode::visit_adm_reconstruction(
         open_compressed_adm_reader(input, kind)?,
         DEFAULT_MAX_EAC3_BYTES,
         config,
         ValidationProfileRequest::Auto,
         &dither,
-        base_policy,
-    )?;
-    let mut plan = AdmExportPlan::new(
+        InternalBasePolicy::CurrentDefault,
+        |_, output| {
+            if normalize_peak.is_some() {
+                adm_peak::observe_peak(
+                    &mut peak,
+                    &output.reconstruction_basis.rows,
+                    output.lfe_pcm.as_deref(),
+                    output.timeline.logical_start_sample,
+                )
+                .map_err(|error| {
+                    let message = error.to_string();
+                    peak_error = Some(error);
+                    eac3_decode::DecodeEac3Error::Sink(message)
+                })?;
+            }
+            Ok(())
+        },
+    );
+    if let Some(error) = peak_error {
+        return Err(error.into());
+    }
+    let preflight = preflight?;
+    let (plan, transports, epoch_reports) = AdmExportPlan::from_source_epochs(
         preflight.sample_rate,
         preflight.duration_samples,
-        preflight.reconstruction_signal_count,
         preflight.base_lfe_present,
-        preflight.dynamic_object_count,
-        preflight.metadata_object_count,
-        preflight.semantic_binding,
+        &preflight.source_epochs,
         policy,
     )?;
-    if let Some(profile) = &preflight.binding_profile {
-        if let Err(error) =
-            plan.apply_decoded_joc_binding_metadata(&preflight.metadata_timeline, profile)
-        {
-            if policy == AdmPolicy::Strict {
-                return Err(error.into());
-            }
-            plan.set_decoded_binding_unavailable(error.to_string())?;
-        }
-    } else if policy == AdmPolicy::Strict {
-        return Err(AdmError::StrictUnresolvedBinding.into());
-    } else {
-        plan.set_decoded_binding_unavailable(preflight.binding_reason.clone().unwrap_or_else(
-            || "decoded JOC/OAMD binding is unavailable for this profile".to_owned(),
-        ))?;
-    }
+    let transport_rows = transports.last().map_or(0, |t| t.rows.end);
+    let adjustment = normalize_peak.map(|target| adm_peak::Attenuation::new(target, peak));
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(output_stage)?;
-    let mut writer = StreamingAdmWriter::new(file, plan)?;
+    let mut writer =
+        StreamingAdmWriter::with_pcm_gain(file, plan, adjustment.map_or(1.0, |v| v.gain_linear))?;
     let mut progress = progress::ProgressReporter::new_named(
         progress_enabled,
         "Exporting",
@@ -657,55 +747,99 @@ fn stream_compressed_adm(
         preflight.sample_rate,
         terminal_width,
     );
+    let mut next_sample = 0;
     let mut adm_error = None;
-    let decode_result = eac3_decode::decode_internal_eac3_reader_with_combined_sink(
+    let written = eac3_decode::visit_adm_reconstruction(
         open_compressed_adm_reader(input, kind)?,
         DEFAULT_MAX_EAC3_BYTES,
         config,
         ValidationProfileRequest::Auto,
         &dither,
-        base_policy,
-        preflight
-            .binding_profile
-            .as_ref()
-            .map(DecodedJocBindingProfile::codec_profile),
-        |access_unit, _metadata, frame, pcm| {
-            progress.update(access_unit.saturating_add(1), frame.sample_range.end_sample);
-            if let Err(error) = writer.write_pcm(
-                &frame.decoded.reconstruction_basis.rows,
-                pcm.joc_input_pcm.lfe.as_deref(),
-            ) {
+        InternalBasePolicy::CurrentDefault,
+        |epoch_index, output| {
+            let result = (|| -> Result<(), AdmError> {
+                let transport = transports.get(epoch_index).ok_or_else(|| {
+                    AdmError::InvalidScene(
+                        "additional source epoch appeared after ADM preflight".to_owned(),
+                    )
+                })?;
+                let epoch = preflight
+                    .source_epochs
+                    .get(epoch_index)
+                    .ok_or_else(|| AdmError::InvalidScene("unknown ADM source epoch".to_owned()))?;
+                let start = output.timeline.logical_start_sample;
+                let end = output.timeline.logical_end_sample;
+                if start != next_sample
+                    || start < epoch.start_sample
+                    || end > epoch.end_sample
+                    || output.reconstruction_basis.rows.len() != transport.source_row_count
+                {
+                    return Err(AdmError::InvalidScene(
+                        "aligned ADM chunk disagrees with planned source epoch".to_owned(),
+                    ));
+                }
+                let samples = usize::try_from(end - start).map_err(|_| AdmError::SizeOverflow)?;
+                let rows = if transport.proven_null_reconstruction {
+                    if output
+                        .reconstruction_basis
+                        .rows
+                        .iter()
+                        .flatten()
+                        .any(|value| *value != 0.0)
+                    {
+                        return Err(AdmError::InvalidScene(
+                            "previously proven-null ADM epoch contains nonzero reconstruction"
+                                .to_owned(),
+                        ));
+                    }
+                    vec![vec![0.0; samples]; transport_rows]
+                } else {
+                    if transport.rows.len() != output.reconstruction_basis.rows.len() {
+                        return Err(AdmError::InvalidScene(
+                            "source epoch transport row map differs".to_owned(),
+                        ));
+                    }
+                    let mut source = output.reconstruction_basis.rows.into_iter();
+                    (0..transport_rows)
+                        .map(|row| {
+                            if transport.rows.contains(&row) {
+                                source.next().expect("validated epoch row map")
+                            } else {
+                                vec![0.0; samples]
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                };
+                writer.write_pcm(&rows, output.lfe_pcm.as_deref())?;
+                next_sample = end;
+                progress.update(
+                    usize::try_from(output.frame_index)
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(1),
+                    end,
+                );
+                Ok(())
+            })();
+            result.map_err(|error| {
                 let message = error.to_string();
                 adm_error = Some(error);
-                return Err(eac3_decode::DecodeEac3Error::Sink(message));
-            }
-            Ok(())
+                eac3_decode::DecodeEac3Error::Sink(message)
+            })
         },
     );
     progress.finish();
     if let Some(error) = adm_error {
         return Err(error.into());
     }
-    let summary = decode_result?;
-    if summary.sample_rate != preflight.sample_rate
-        || summary.duration_samples != preflight.duration_samples
-        || summary.frames != preflight.access_units
-        || summary.max_reconstruction_rows != preflight.reconstruction_signal_count
-        || summary.object_count != preflight.metadata_object_count
-        || summary.max_frame_samples > preflight.max_frame_samples
-    {
-        return Err(io::Error::other(
-            "streaming decode summary disagrees with the ADM preflight plan",
-        )
-        .into());
+    if written? != preflight || next_sample != preflight.duration_samples {
+        return Err(io::Error::other("source input, aligned PCM extent or epoch metadata changed between ADM preflight and write").into());
     }
     if progress_enabled {
         eprintln!("Finalizing ADM BWF...");
     }
     let (file, report, stats) = writer.finish()?;
     file.sync_all()?;
-    debug_assert!(preflight.max_au_bytes > 0);
-    Ok((report, stats))
+    Ok((report, stats, adjustment, epoch_reports))
 }
 
 fn unique_output_sibling(path: &Path, role: &str) -> Result<PathBuf, Box<dyn Error>> {
@@ -1027,6 +1161,98 @@ struct SceneManifestDisk {
     objects: Vec<ObjectManifestDisk>,
     semantic_binding: SemanticBindingState,
     decoded_joc_binding_profile: Option<String>,
+    source_reconstruction_timing: Option<String>,
+}
+
+const CAPTURE_QMF_TIMING_SCHEMA: &str = "openjoc.causal-qmf-tail.v1";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CapturedQmfTiming {
+    schema: String,
+    flat7_qmf: bool,
+    duration_samples: u64,
+    qmf_latency_samples: usize,
+    tail: ReconstructionBasis,
+}
+
+fn align_captured_basis(
+    basis: &ReconstructionBasis,
+    capture: &CapturedQmfTiming,
+    sample_rate: u32,
+    duration_samples: u64,
+) -> Result<ReconstructionBasis, Box<dyn Error>> {
+    if capture.schema != CAPTURE_QMF_TIMING_SCHEMA || capture.duration_samples != duration_samples {
+        return Err(io::Error::other("capture source timing does not match the scene").into());
+    }
+    let mut timeline = ReconstructionOutputTimeline::new();
+    timeline.set_flat7_qmf(capture.flat7_qmf)?;
+    if capture.qmf_latency_samples != timeline.active_qmf_latency_samples() {
+        return Err(
+            io::Error::other("capture QMF timing does not match the declared filterbank").into(),
+        );
+    }
+    let total = usize::try_from(duration_samples)?;
+    if basis.rows.is_empty() || basis.rows.iter().any(|row| row.len() != total) {
+        return Err(io::Error::other(
+            "captured reconstruction basis length does not match the scene",
+        )
+        .into());
+    }
+    let mut aligned = ReconstructionBasis {
+        rows: vec![Vec::with_capacity(total); basis.rows.len()],
+    };
+    let mut next_sample = 0;
+    let mut append =
+        |output: openjoc_joc::AlignedReconstructionOutput| -> Result<(), Box<dyn Error>> {
+            if output.timeline.logical_start_sample != next_sample
+                || output.reconstruction_basis.rows.len() != aligned.rows.len()
+            {
+                return Err(
+                    io::Error::other("non-contiguous aligned reconstruction capture").into(),
+                );
+            }
+            next_sample = output.timeline.logical_end_sample;
+            for (destination, row) in aligned
+                .rows
+                .iter_mut()
+                .zip(output.reconstruction_basis.rows)
+            {
+                destination.extend(row);
+            }
+            Ok(())
+        };
+    // A retained capture already owns its source samples; feed only bounded
+    // reconstruction chunks to the same timeline used for direct ADM.
+    for (index, start) in (0..total).step_by(1536).enumerate() {
+        let end = (start + 1536).min(total);
+        let frame = ReconstructionBasis {
+            rows: basis
+                .rows
+                .iter()
+                .map(|row| row[start..end].to_vec())
+                .collect(),
+        };
+        for output in timeline.push_reconstruction_frame(
+            index as u64,
+            sample_rate,
+            start as u64,
+            end as u64,
+            &frame,
+            None,
+            false,
+        )? {
+            append(output)?;
+        }
+    }
+    for output in timeline.finish(&capture.tail)? {
+        append(output)?;
+    }
+    if next_sample != duration_samples {
+        return Err(
+            io::Error::other("captured QMF tail did not complete the source interval").into(),
+        );
+    }
+    Ok(aligned)
 }
 
 #[derive(serde::Deserialize)]
@@ -1037,7 +1263,7 @@ struct ObjectManifestDisk {
 
 fn load_scene_directory(
     directory: &Path,
-) -> Result<(ObjectScene, Option<&'static str>), Box<dyn Error>> {
+) -> Result<(ObjectScene, Option<&'static str>, &'static str), Box<dyn Error>> {
     let manifest: SceneManifestDisk =
         serde_json::from_slice(&fs::read(directory.join("scene.json"))?)?;
     let reconstruction_basis = if directory
@@ -1067,7 +1293,7 @@ fn load_scene_directory(
                 .ok_or_else(|| io::Error::other("base LFE WAV has no channel").into())
         })
         .transpose()?;
-    let scene = ObjectScene {
+    let mut scene = ObjectScene {
         sample_rate: manifest.sample_rate,
         duration_samples: manifest.duration_samples,
         objects: manifest
@@ -1089,7 +1315,38 @@ fn load_scene_directory(
         .decoded_joc_binding_profile
         .as_deref()
         .and_then(DecodedJocBindingProfile::known_profile_name);
-    Ok((scene, profile))
+    let pcm_domain = match manifest.source_reconstruction_timing.as_deref() {
+        None => "provided_capture_samples_unverified_alignment",
+        Some(CAPTURE_QMF_TIMING_SCHEMA) => {
+            let tail_path = directory.join("diagnostics/reconstruction_tail.json");
+            if fs::metadata(&tail_path)?.len() > MAX_RECONSTRUCTION_BASIS_JSON_BYTES as u64 {
+                return Err(io::Error::other(
+                    "capture reconstruction tail exceeds the diagnostic limit",
+                )
+                .into());
+            }
+            let timing: CapturedQmfTiming = serde_json::from_slice(&fs::read(tail_path)?)?;
+            let basis = scene
+                .reconstruction_basis
+                .take()
+                .ok_or(AdmError::NoReconstructionSignals)?;
+            scene.reconstruction_basis = Some(align_captured_basis(
+                &basis,
+                &timing,
+                scene.sample_rate,
+                scene.duration_samples,
+            )?);
+            scene.validate()?;
+            "source_aligned"
+        }
+        Some(other) => {
+            return Err(io::Error::other(format!(
+                "unsupported capture reconstruction timing: {other}"
+            ))
+            .into());
+        }
+    };
+    Ok((scene, profile, pcm_domain))
 }
 
 fn self_test_adm() -> Result<(), Box<dyn Error>> {
@@ -1304,7 +1561,13 @@ fn decode_payload(values: &[String]) -> Result<(), Box<dyn Error>> {
         },
     )?;
     let scene = decoder.finish()?;
-    write_scene(&arguments.output, &scene, arguments.output_format, None)?;
+    write_scene(
+        &arguments.output,
+        &scene,
+        arguments.output_format,
+        None,
+        None,
+    )?;
     Ok(())
 }
 
@@ -1876,6 +2139,12 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
     if arguments.streaming {
         return decode_eac3_streaming(arguments);
     }
+    write_staged_decode_output(&arguments.output, |output| {
+        decode_eac3_capture(arguments, output)
+    })
+}
+
+fn decode_eac3_capture(arguments: &DecodeEac3Args, output: &Path) -> Result<(), Box<dyn Error>> {
     let media = load_eac3(&arguments.input)?;
     let stream = &media.bytes;
     let config = PayloadDecoderConfig {
@@ -1884,16 +2153,22 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
     };
     let selected_profile =
         eac3_decode::resolve_profile_for_stream(stream, config, arguments.validation_profile)?;
-    let sink_output = arguments.output.clone();
     let mut capture_profile = None;
+    let mut capture_flat7 = None;
+    let mut capture_discontinuous = false;
     let capture_frame = |frame_index,
                          metadata: &openjoc_eac3::JocMetadataFrame,
                          frame: &openjoc_scene::DecodedPayloadFrame| {
         // In capture mode the final committed token covers every frame, even
         // after the bounded debug writer has stopped emitting diagnostics.
         capture_profile.clone_from(&frame.decoded_joc_binding);
+        let flat7 = frame.uses_flat7_qmf();
+        if frame.decoded.state_reset || capture_flat7.is_some_and(|previous| previous != flat7) {
+            capture_discontinuous = true;
+        }
+        capture_flat7.get_or_insert(flat7);
         write_frame_debug(
-            &sink_output,
+            output,
             frame_index,
             metadata,
             frame,
@@ -1901,7 +2176,7 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
         )
         .map_err(|error| eac3_decode::DecodeEac3Error::Sink(error.to_string()))
     };
-    let scene = if arguments.internal_base {
+    let (scene, tail) = if arguments.internal_base {
         let dither = deterministic_dither_values();
         let mut base_capture = InternalBasePcm {
             base_policy: arguments.internal_base_policy,
@@ -1920,7 +2195,7 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
                     .map_err(eac3_decode::DecodeEac3Error::Sink)
             },
         )?;
-        base_capture.write(&sink_output)?;
+        base_capture.write(output)?;
         scene
     } else {
         let base_paths = match &arguments.downmix {
@@ -1929,7 +2204,7 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
                 downmix: path.clone(),
                 lfe: None,
             },
-            None => decode_base_audio(&arguments.input, &arguments.output)?,
+            None => decode_base_audio(&arguments.input, output)?,
         };
         let downmix = if arguments.downmix.is_some() {
             read_input_wave(&base_paths.downmix)?
@@ -1941,7 +2216,7 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
             .as_ref()
             .map(|path| -> Result<_, Box<dyn Error>> { Ok(decode(&fs::read(path)?)?) })
             .transpose()?;
-        write_compatible_base_inventory(&arguments.output, &base_paths, &downmix, lfe.as_ref())?;
+        write_compatible_base_inventory(output, &base_paths, &downmix, lfe.as_ref())?;
         eac3_decode::decode_aligned_eac3_with_sink_and_lfe(
             stream,
             &downmix,
@@ -1951,11 +2226,29 @@ fn decode_eac3(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error>> {
             capture_frame,
         )?
     };
+    // Original raw causal capture artifacts remain untouched. Only a
+    // continuous, fixed-topology capture can be aligned from one real tail.
+    let timing = if capture_discontinuous {
+        None
+    } else {
+        capture_flat7.map(|flat7_qmf| {
+            let mut timeline = ReconstructionOutputTimeline::new();
+            timeline.set_flat7_qmf(flat7_qmf).expect("empty timeline");
+            CapturedQmfTiming {
+                schema: CAPTURE_QMF_TIMING_SCHEMA.to_owned(),
+                flat7_qmf,
+                duration_samples: scene.duration_samples,
+                qmf_latency_samples: timeline.active_qmf_latency_samples(),
+                tail,
+            }
+        })
+    };
     write_scene(
-        &arguments.output,
+        output,
         &scene,
         arguments.output_format,
         capture_profile.as_ref(),
+        timing.as_ref(),
     )
 }
 
@@ -3433,17 +3726,15 @@ fn decode_eac3_streaming(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error
             .into());
         }
     };
-    let staging = create_streaming_stage(&arguments.output)?;
-    let result = (|| -> Result<(), Box<dyn Error>> {
+    write_staged_decode_output(&arguments.output, |staging| {
         let config = PayloadDecoderConfig {
             reference_screen: None,
             oamd: OamdDecoderConfig::with_trim_configuration_count(
                 arguments.trim_configuration_count,
             ),
         };
-        let sink_output = staging.clone();
         let component_export = RefCell::new(StreamingComponentExport::new(
-            &staging,
+            staging,
             arguments.output_format,
         )?);
         let dither = deterministic_dither_values();
@@ -3468,29 +3759,35 @@ fn decode_eac3_streaming(arguments: &DecodeEac3Args) -> Result<(), Box<dyn Error
             },
         )?;
         component_export.into_inner().finish(&summary)?;
-        write_streaming_summary(&sink_output, input_kind, &summary)?;
+        write_streaming_summary(staging, input_kind, &summary)?;
         Ok(())
-    })();
-    match result {
-        Ok(()) => match fs::rename(&staging, &arguments.output) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = fs::remove_dir_all(&staging);
-                Err(error.into())
-            }
-        },
-        Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
-            Err(error)
-        }
-    }
+    })
 }
 
-fn create_streaming_stage(output: &Path) -> Result<PathBuf, Box<dyn Error>> {
+/// Both diagnostic modes publish only a complete output directory. In
+/// particular, a capture can fail after writing debug frames for an earlier
+/// compatible source epoch; never leave those in the requested destination.
+fn write_staged_decode_output(
+    output: &Path,
+    write: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let staging = create_decode_stage(output)?;
+    let result = write(&staging).and_then(|()| {
+        ensure_output_directory_available(output)?;
+        fs::rename(&staging, output)?;
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn create_decode_stage(output: &Path) -> Result<PathBuf, Box<dyn Error>> {
     if output.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("streaming output already exists: {}", output.display()),
+            format!("decode output already exists: {}", output.display()),
         )
         .into());
     }
@@ -3520,7 +3817,7 @@ fn create_streaming_stage(output: &Path) -> Result<PathBuf, Box<dyn Error>> {
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "could not allocate unique streaming staging directory",
+        "could not allocate unique decode staging directory",
     )
     .into())
 }
@@ -4444,15 +4741,29 @@ fn write_scene(
     scene: &openjoc_scene::ObjectScene,
     sample_format: SampleFormat,
     capture_profile: Option<&DecodedJocBindingProfile>,
+    source_timing: Option<&CapturedQmfTiming>,
 ) -> Result<(), Box<dyn Error>> {
     let basis_samples = scene
         .reconstruction_basis
         .as_ref()
         .map_or(0, |basis| basis.rows.iter().map(Vec::len).sum());
     let lfe_samples = scene.base_lfe_pcm.as_ref().map_or(0, Vec::len);
-    ensure_capture_retention_budget(basis_samples, lfe_samples, sample_format)?;
+    let tail_samples =
+        source_timing.map_or(0, |timing| timing.tail.rows.iter().map(Vec::len).sum());
+    ensure_capture_retention_budget(
+        basis_samples
+            .checked_add(tail_samples)
+            .ok_or_else(|| io::Error::other("captured tail retention overflow"))?,
+        lfe_samples,
+        sample_format,
+    )?;
     let reconstruction_basis_json = scene.to_reconstruction_basis_json_pretty()?;
-    if reconstruction_basis_json.len() > MAX_RECONSTRUCTION_BASIS_JSON_BYTES {
+    let timing_json = source_timing.map(serde_json::to_vec_pretty).transpose()?;
+    if reconstruction_basis_json
+        .len()
+        .saturating_add(timing_json.as_ref().map_or(0, Vec::len))
+        > MAX_RECONSTRUCTION_BASIS_JSON_BYTES
+    {
         return Err(io::Error::other(format!(
             "reconstruction-basis JSON is {} bytes, above the {}-byte retained diagnostic limit",
             reconstruction_basis_json.len(),
@@ -4464,10 +4775,21 @@ fn write_scene(
     let metadata = output.join("metadata");
     fs::create_dir_all(&rows)?;
     fs::create_dir_all(&metadata)?;
-    fs::write(
-        output.join("scene.json"),
-        scene.to_manifest_json_pretty_with_binding_profile(capture_profile)?,
-    )?;
+    let manifest = scene.to_manifest_json_pretty_with_binding_profile(capture_profile)?;
+    if let Some(timing_json) = timing_json {
+        fs::write(
+            output.join("diagnostics/reconstruction_tail.json"),
+            timing_json,
+        )?;
+        let mut manifest: serde_json::Value = serde_json::from_str(&manifest)?;
+        manifest["source_reconstruction_timing"] = serde_json::json!(CAPTURE_QMF_TIMING_SCHEMA);
+        fs::write(
+            output.join("scene.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+    } else {
+        fs::write(output.join("scene.json"), manifest)?;
+    }
     let component_layout = scene.decoded_component_layout(vec![
         openjoc_scene::BaseFullBandChannel::FrontLeft,
         openjoc_scene::BaseFullBandChannel::FrontRight,

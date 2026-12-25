@@ -45,12 +45,20 @@ full-band row is mixed once. LFE follows its own route. The render summary
 identifies the panning used for the last rendered frame. Peak normalization
 and performance reporting use the same native speaker session.
 
+On standard 5.1.x, 7.1.x and 9.1.x height presets, automatic panning also
+recognizes a narrow 48 kHz, 5.X + Phase (index 3) point presentation: an
+independent LFE and fifteen active full-band room points updated together
+at the AU boundary with the supported 1,536-sample ramp. The projected rows
+carry the full-band sound; the decoder does not add the same downmix again.
+A matching AU without new object updates retains that presentation. This
+does not change forced modes, custom layouts, 22.2 or semantic object IDs.
+
 Set `OPENJOC_POINT_PANNING` before starting the render to override the default.
 
 | Value | Physical speaker behavior |
 | --- | --- |
 | `objects` | Require a supported binding to OAMD positions. The render reports the frame index if the binding is unavailable. |
-| `legacy` | Use the previous speaker renderer, including the Flat7 bed-plane presentation where supported. |
+| `legacy` | Use the previous speaker renderer, including the Flat7 bed-plane presentation where supported. Standard 5.1.x, 7.1.x, and 9.1.x height layouts use the spatial projector, not the bed-only Flat7 plan. |
 | `phase` | Select the fitted Flat7 phase matrix for supported phase-signaled streams. |
 
 The current presets are:
@@ -63,6 +71,11 @@ The current presets are:
 
 A preset defines speaker identities, geometry, LFE destinations, and PCM
 channel order. Object panning uses the same XYZ projector across presets.
+
+System H (22.2) uses the spatial projector for Flat7 point presentations as
+well. Height content can reach the upper speakers, including when using the
+legacy override. The decoded LFE plane feeds both existing LFE destinations;
+this does not reconstruct a second independent source LFE.
 
 `2.0` means physical `FL, FR` speakers. With object panning, a centered point
 feeds both speakers equally and LFE follows the stream's downmix coefficient.
@@ -78,6 +91,9 @@ For diagnostics, `--topology bridge-control.json` supplies complete bridge
 control. This option and isolated contribution modes (`base-only` or
 `reconstruction-only`) select the diagnostic renderer and require the
 `objects` override to be unset.
+
+The diagnostic renderer leaves stereo on the aligned spatial path.
+Explicit topology always uses the supplied bridge control.
 
 An initial or rebuilt automatic topology installs the pre-event state. Timed
 metadata takes effect at its quantized event boundary; the frame-end metadata

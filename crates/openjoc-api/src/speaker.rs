@@ -39,7 +39,7 @@ impl SpeakerPanning {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ObjectRowBinding {
     Decoded,
-    Flat7Points,
+    CarrierPoints,
 }
 
 /// Copies a decoded plane into a reusable buffer and applies the frame's
@@ -76,6 +76,7 @@ impl SpeakerRenderer {
             ),
             frame_bridge: JocSpatialFrameBridge,
             bridge: JocSpatialBridge::new(),
+            flat7_plan: flat7_speaker::point_layout(&layout),
             layout,
             expected_coordinates: None,
             next_input_frame: 0,
@@ -146,6 +147,7 @@ impl SpeakerRenderer {
                 let aligned = self.timeline.finish(tail)?;
                 rendered = self.render_aligned_outputs(aligned)?;
             }
+            self.assembler.finish_epoch()?;
             self.timeline.reset();
             self.pending_frames.clear();
             self.assembler.reset();
@@ -174,23 +176,52 @@ impl SpeakerRenderer {
         // Once the bridge queues its first AU, keep its timeline until a splice.
         let can_start_causal = self.base_coordinates.is_none()
             && (splice_tail.is_none() || self.final_linked_gain.is_none())
-            && flat7_speaker::point_layout(&self.layout).is_some();
+            && self.flat7_plan.is_some();
         let flat7_rows = frame.uses_flat7_qmf()
             && frame.decoded.reconstruction_basis.rows.len() == 15
             && base.lfe.is_some();
+        // On a height target the causal floor renderer cannot own this 5.X +
+        // Phase point presentation. Its rows already contain the programme;
+        // use the same exclusive row ownership on the spatial projector instead
+        // of adding the implicit compatibility downmix to those rows.
+        let phase_height_points = self.panning_policy == SpeakerPanning::Automatic
+            && !common_binding
+            && frame.joc.header.downmix_index == 3
+            && frame.sample_rate == 48_000
+            && frame.sample_range.len() == 1536
+            && frame.decoded.reconstruction_basis.rows.len() == 15
+            && base.lfe.is_some()
+            && pcm_planes.compatibility_pcm.lfe.is_some()
+            // Presets have no caller-provided speaker coordinates.
+            && self.layout.channel_coordinates().is_empty()
+            && !self.layout.is_system_h()
+            && self
+                .layout
+                .spatial()
+                .topology()
+                .layers
+                .iter()
+                .any(|layer| layer.z > 0.0);
+        let point_rows = flat7_rows || phase_height_points;
         let use_legacy = self.panning_policy.uses_legacy_presentation();
         #[cfg(not(target_arch = "wasm32"))]
         let point_start =
             super::decode_timing::start(self.render_timing.enabled && can_start_causal);
-        let point_event = if (flat7_rows || can_start_causal) && (use_legacy || !common_binding) {
+        let point_event = if (point_rows || can_start_causal) && (use_legacy || !common_binding) {
             flat7_speaker::point_event(frame, self.reference_screen)
         } else {
             None
         };
+        // This ownership is proven for complete AU-aligned phase-point updates,
+        // not for the part of an AU preceding a delayed update.
+        let complete_points = point_event.as_ref().is_some_and(|event| {
+            !phase_height_points
+                || usize::try_from(frame.sample_range.start_sample) == Ok(event.start_sample)
+        });
         let object_binding = if common_binding {
             Some(ObjectRowBinding::Decoded)
-        } else if flat7_rows && (point_event.is_some() || self.retains_flat7_points(frame)) {
-            Some(ObjectRowBinding::Flat7Points)
+        } else if point_rows && (complete_points || self.retains_carrier_points(frame)) {
+            Some(ObjectRowBinding::CarrierPoints)
         } else {
             None
         };
@@ -270,10 +301,11 @@ impl SpeakerRenderer {
         Ok(rendered)
     }
 
-    /// An AU can hold the previous Flat7 point metadata without repeating it.
-    fn retains_flat7_points(&self, frame: &DecodedPayloadFrame) -> bool {
+    /// An AU can hold the previous carrier point metadata without repeating it.
+    fn retains_carrier_points(&self, frame: &DecodedPayloadFrame) -> bool {
         self.pending_frames.back().is_some_and(|previous| {
-            previous.object_binding == Some(ObjectRowBinding::Flat7Points)
+            previous.object_binding == Some(ObjectRowBinding::CarrierPoints)
+                && previous.frame.joc.header.downmix_index == frame.joc.header.downmix_index
                 && previous.frame.programme_layout == frame.programme_layout
                 && !frame
                     .oamd
@@ -292,7 +324,7 @@ impl SpeakerRenderer {
         base: &DecodedAccessUnitPcm,
         event: &openjoc_render::Flat7PointEvent,
     ) -> Result<RenderedBlock, OpenJocError> {
-        let plan = flat7_speaker::point_layout(&self.layout).ok_or_else(|| {
+        let plan = self.flat7_plan.as_ref().ok_or_else(|| {
             OpenJocError::Render(
                 "the Flat7 point presentation does not own this speaker layout".to_owned(),
             )
@@ -318,7 +350,7 @@ impl SpeakerRenderer {
         let latency = self.timeline.active_qmf_latency_samples();
         let state = self.flat7_point.get_or_insert_with(|| {
             flat7_speaker::Flat7Speaker::new(
-                plan.rows,
+                plan.rows(),
                 latency,
                 self.panning_policy == SpeakerPanning::Phase,
             )
@@ -328,7 +360,7 @@ impl SpeakerRenderer {
         // presentation, and summing the carriers back in double-counts it.
         // A 2.0 target sums the base stereo downmix with the objects, so the
         // bed arrives as two already downmixed planes.
-        let stereo = if plan.rows == openjoc_render::Flat7PointRows::FrontOnly {
+        let stereo = if plan.rows() == openjoc_render::Flat7PointRows::FrontOnly {
             let matrix = openjoc_eac3::stereo_downmix_matrix(
                 openjoc_eac3::StereoDownmixMode::Auto,
                 base.downmix,
@@ -355,31 +387,13 @@ impl SpeakerRenderer {
                     right[index] += value;
                 }
             }
-            Some((
-                vec![left, right],
-                vec![
-                    openjoc_eac3::ChannelLocation::Left,
-                    openjoc_eac3::ChannelLocation::Right,
-                ],
-            ))
+            Some([left, right])
         } else {
             None
         };
-        let (bed_source, bed_locations): (&[Vec<f64>], &[openjoc_eac3::ChannelLocation]) =
-            match &stereo {
-                Some((planes, locations)) => (planes, locations),
-                None => (&[], &[]),
-            };
         #[cfg(not(target_arch = "wasm32"))]
         let spatial_start = super::decode_timing::start(self.render_timing.enabled);
-        let rendered = state.render(
-            &rows,
-            &quadrature_rows,
-            lfe,
-            bed_source,
-            bed_locations,
-            event,
-        );
+        let rendered = state.render(&rows, &quadrature_rows, lfe, stereo.as_ref(), event);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(elapsed) = super::decode_timing::finish(spatial_start) {
             self.render_timing.spatial_bridge_render += elapsed;
@@ -388,13 +402,7 @@ impl SpeakerRenderer {
         // not cost the next one an allocation.
         self.flat7_row_scratch = rows;
         self.flat7_quadrature_scratch = quadrature_rows;
-        let rendered = rendered?;
-        let empty = vec![0.0; lfe.len()];
-        let channels = plan
-            .order
-            .into_iter()
-            .map(|source| source.map_or_else(|| empty.clone(), |index| rendered[index].clone()))
-            .collect();
+        let channels = plan.output_planes(&rendered?);
         Ok(RenderedBlock {
             sample_rate: frame.sample_rate,
             logical_start_sample: frame.sample_range.start_sample,
@@ -443,6 +451,7 @@ impl SpeakerRenderer {
                 .front()
                 .is_some_and(|next| next.dependent_channels_only != pending.dependent_channels_only)
             {
+                self.assembler.finish_epoch()?;
                 self.assembler.reset();
                 self.bridge.reset();
             }
@@ -478,6 +487,24 @@ impl SpeakerRenderer {
         let stereo = self.layout.is_stereo();
         let common_profile_stereo = self.uses_compatibility_stereo(frame);
         let calibrated_base = base.with_dialnorm_applied();
+        if frame.is_null_spliced_standard_bed() {
+            let samples = usize::try_from(frame.sample_range.len())
+                .map_err(|_| OpenJocError::Render("sample count overflow".to_owned()))?;
+            let mut active = vec![vec![0.0; samples]; self.layout.spatial().active_channel_count()];
+            // The label order is immaterial for identically zero essences.
+            // This is not a Base downmix: §6.3.2.2 bypasses only the LFE.
+            if stereo {
+                self.fold_independent_lfe(&mut active, &calibrated_base, 0)?;
+            }
+            return self.finish_aligned_speaker_block(
+                frame,
+                &calibrated_base,
+                &active,
+                samples,
+                logical_start_sample,
+                false,
+            );
+        }
         let mut calibrated_frame = frame.clone();
         if dependent_channels_only {
             // The fallback projects decoded channels, not unbound object events.
@@ -630,23 +657,7 @@ impl SpeakerRenderer {
         if stereo && object_start < sample_count {
             // The decoded rows already carry the full-band programme. RcLfe is
             // the separate PCM plane, with its own metadata-selected fold.
-            let matrix = openjoc_eac3::stereo_downmix_matrix(
-                super::stereo_downmix_mode(self.downmix_policy),
-                base.downmix,
-                &base.channel_locations,
-            )
-            .map_err(|error| OpenJocError::Render(error.to_string()))?;
-            if let (Some(gain), Some(lfe)) =
-                (matrix.lfe_coefficient(), calibrated_base.lfe.as_deref())
-            {
-                for channel in &mut active {
-                    for (sample, lfe_sample) in
-                        channel[object_start..].iter_mut().zip(&lfe[object_start..])
-                    {
-                        *sample += gain * lfe_sample;
-                    }
-                }
-            }
+            self.fold_independent_lfe(&mut active, &calibrated_base, object_start)?;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(elapsed) = super::decode_timing::finish(spatial_start) {
@@ -655,6 +666,47 @@ impl SpeakerRenderer {
                 .spatial_bridge_render
                 .saturating_add(elapsed);
         }
+        self.finish_aligned_speaker_block(
+            frame,
+            &calibrated_base,
+            &active,
+            sample_count,
+            logical_start_sample,
+            object_start < sample_count,
+        )
+    }
+
+    fn fold_independent_lfe(
+        &self,
+        active: &mut [Vec<f64>],
+        base: &DecodedAccessUnitPcm,
+        start: usize,
+    ) -> Result<(), OpenJocError> {
+        let matrix = openjoc_eac3::stereo_downmix_matrix(
+            super::stereo_downmix_mode(self.downmix_policy),
+            base.downmix,
+            &base.channel_locations,
+        )
+        .map_err(|error| OpenJocError::Render(error.to_string()))?;
+        if let (Some(gain), Some(lfe)) = (matrix.lfe_coefficient(), base.lfe.as_deref()) {
+            for channel in active {
+                for (sample, lfe_sample) in channel[start..].iter_mut().zip(&lfe[start..]) {
+                    *sample += gain * lfe_sample;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_aligned_speaker_block(
+        &mut self,
+        frame: &DecodedPayloadFrame,
+        calibrated_base: &DecodedAccessUnitPcm,
+        active: &[Vec<f64>],
+        sample_count: usize,
+        logical_start_sample: u64,
+        rendered_objects: bool,
+    ) -> Result<RenderedBlock, OpenJocError> {
         let mut channels = vec![vec![0.0; sample_count]; self.layout.channel_count()];
         let mut active_index = 0;
         for (output_index, channel) in self.layout.spatial().channels().iter().enumerate() {
@@ -672,7 +724,7 @@ impl SpeakerRenderer {
             &mut channels,
             calibrated_base.lfe.as_deref(),
         )?;
-        self.render_decoded_objects = object_start < sample_count;
+        self.render_decoded_objects = rendered_objects;
         self.expected_frame = self.expected_frame.saturating_add(1);
         self.expected_sample = self.expected_sample.saturating_add(sample_count as u64);
         Ok(RenderedBlock {
@@ -754,6 +806,7 @@ impl SpeakerRenderer {
         }
         let aligned = self.timeline.finish(tail)?;
         let mut rendered = self.render_aligned_outputs(aligned)?;
+        self.assembler.finish_epoch()?;
         if !self.pending_frames.is_empty() {
             return Err(OpenJocError::Render(
                 "reconstruction timeline left pending frames".to_owned(),

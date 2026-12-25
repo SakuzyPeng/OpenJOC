@@ -49,7 +49,7 @@ fn redirected_root_help_is_plain_and_lists_real_commands() {
 fn version_is_a_script_safe_stdout_only_contract() {
     let result = openjoc().arg("--version").output().expect("run openjoc");
     assert!(result.status.success());
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.22.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.23.0");
     assert_eq!(
         String::from_utf8(result.stdout).expect("UTF-8 version"),
         format!("OpenJOC {}\n", env!("CARGO_PKG_VERSION"))
@@ -142,6 +142,10 @@ fn decode_help_freezes_semantic_profile_and_streaming_boundaries() {
     assert!(stdout.contains("not authored-object PCM"));
     assert!(stdout.contains("seekable ordinary ISO BMFF"));
     assert!(stdout.contains("never downgraded"));
+    assert!(stdout.contains("single fixed-topology scene"));
+    assert!(stdout.contains("without ObjectScene capture"));
+    assert!(stdout.contains("direct export-adm"));
+    assert!(stdout.contains("only after successful completion"));
     assert!(!stdout.contains("object stems"));
 }
 
