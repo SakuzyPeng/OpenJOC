@@ -38,18 +38,18 @@ jobs:
         run: python -m mkdocs build --strict
 
       - name: Configure GitHub Pages
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.event.repository.has_pages
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.event.repository.has_pages
         uses: actions/upload-pages-artifact@v4
         with:
           path: site
 
   deploy:
     name: Deploy documentation
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.event.repository.has_pages
     needs: build
     runs-on: ubuntu-24.04
     permissions:
