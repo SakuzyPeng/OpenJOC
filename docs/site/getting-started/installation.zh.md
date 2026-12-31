@@ -5,6 +5,12 @@
 
 你可以从 crates.io 安装，也可以使用发行版压缩包，或者从仓库源代码构建 CLI。crates.io 这种方式需要 Cargo 和 Rust 1.89 或更新版本，这是工作区声明的最低支持版本。
 
+Python 应用应使用独立的原生 wheel，而不是 CLI 或 C SDK 压缩包。
+
+## Python 包
+
+所需版本在 [PyPI](https://pypi.org/project/openjoc/) 发布后，使用 `python -m pip install openjoc` 安装，也可以安装项目提供的兼容 wheel。Python 包要求 Python 3.10+ 和 NumPy，内置原生解码库与两套 HRTF。PyPI 与 GitHub Release 分别发布，安装前请核对版本是否可用。平台、示例与限制详见 [Python API](../reference/python-api.md)。
+
 ## crates.io
 
 CLI 与库 crate 使用相同的发布版本号。GitHub Release 可能早于 crate 上架，可安装版本请以 [crates.io](https://crates.io/crates/openjoc-cli) 为准。
@@ -67,7 +73,11 @@ cargo build -p openjoc-capi --release
 
 从 [OpenJOC 发行版页面](https://github.com/chyinan/OpenJOC/releases)下载与你的平台匹配的软件包。把它解压到自己有权限管理的目录，然后将 CLI 加入 `PATH`，或者直接使用完整路径调用。
 
-v0.23.0 发布工作流的目标平台是 macOS arm64、Windows x86_64 和 GNU/Linux x86_64。不同平台的软件包有各自的运行时和许可要求；请参考压缩包附带的快速开始说明。
+发布工作流的目标平台是 macOS arm64、Windows x86_64 和 GNU/Linux x86_64。
+普通 `openjoc-<版本>-<目标平台>` 压缩包包含 CLI 可执行文件（保留两套内置 HRTF）、文档和许可声明。
+从 v0.23.0 之后的版本开始，普通包不再重复附带 C ABI 库和头文件。若要进行原生集成，
+请单独下载匹配版本的 `openjoc-sdk-<版本>-<平台>` 压缩包，参见 [C ABI](../reference/c-abi.zh.md)。
+既有 CLI 调用及按需使用 FFmpeg/ffprobe 的要求不变。其他生态软件包拥有各自的运行时及许可要求，请参考各包附带的快速开始说明。
 
 ## 从源代码构建
 

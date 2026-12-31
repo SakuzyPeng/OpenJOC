@@ -2,6 +2,12 @@
 
 You can install from crates.io, use a release archive, or build the CLI from the repository. The crates.io route needs Cargo and Rust 1.89 or newer, the minimum version the workspace declares.
 
+For Python applications, use the native Python wheel rather than the CLI or C SDK archive.
+
+## Python package
+
+Install an available version from [PyPI](https://pypi.org/project/openjoc/) with `python -m pip install openjoc`, or use a compatible wheel supplied by the project. The package requires Python 3.10+ and NumPy; it includes the native decoder and both built-in HRTFs. Registry publication is separate from GitHub Releases, so check availability before installing. See the [Python API guide](../reference/python-api.md) for platforms, examples and limitations.
+
 ## crates.io
 
 The CLI and its library crates use the same release version. Check [crates.io](https://crates.io/crates/openjoc-cli) for the available versions; a GitHub Release can precede registry publication.
@@ -64,7 +70,15 @@ If `cargo install` finishes but the shell cannot find `openjoc`, add `$HOME/.car
 
 Download the matching platform asset from the [OpenJOC releases page](https://github.com/chyinan/OpenJOC/releases). Extract it into a directory you control and put the CLI on your `PATH`, or invoke it by its full path.
 
-The v0.23.0 release workflow targets macOS arm64, Windows x86_64, and GNU/Linux x86_64. Ecosystem packages have their own runtime and licensing boundaries; use the package quick-start material that ships with each archive.
+The release workflow targets macOS arm64, Windows x86_64, and GNU/Linux x86_64.
+The ordinary `openjoc-<version>-<target>` archive contains the CLI executable
+(with both built-in HRTFs), documentation and license notices. Starting after
+v0.23.0, it no longer duplicates C ABI libraries and headers. For native
+integration, download the same-version `openjoc-sdk-<version>-<platform>`
+archive separately; see [C ABI](../reference/c-abi.md).
+Existing CLI invocations and optional FFmpeg/ffprobe requirements are unchanged.
+Other ecosystem packages have their own runtime and licensing boundaries; use
+the package quick-start material that ships with each archive.
 
 ## Build from source
 

@@ -98,34 +98,35 @@ pub fn emdf_payloads(payloads: &[(u64, &[u8])], vendor_compat: bool) -> Vec<u8> 
 pub fn emdf_payloads_with_offset(
     payloads: &[(u64, &[u8])],
     vendor_compat: bool,
-    offset: Option<u16>,
+    oamd_offset: Option<u16>,
 ) -> Vec<u8> {
     let mut container = Bits::default();
     container.push(0, 2);
     container.push(0, 3);
     for &(id, payload) in payloads {
+        let offset = oamd_offset.filter(|_| id == 11);
         container.push(id, 5);
         container.push(u64::from(offset.is_some()), 1);
         if let Some(value) = offset {
             container.push(u64::from(value), 11);
+            container.push(0, 1); // reserved
         }
-        container.push(0, 1);
-        container.push(1, 1);
-        container.push(1, 2);
+        container.push(0, 1); // duration absent
+        container.push(1, 1); // group ID present
+        container.push(u64::from(oamd_offset.is_none()), 2); // offset pair uses group 0
         container.push(0, 1);
         container.push(u64::from(!vendor_compat), 1);
         if !vendor_compat {
             container.push(0, 8);
         }
         container.push(0, 1);
-        if vendor_compat && id == 11 {
+        if vendor_compat && id == 11 && offset.is_none() {
             container.push(0, 1);
         } else {
             if offset.is_none() {
                 container.push(1, 1);
+                container.push(0, 2); // duplicate controls
             }
-            container.push(0, 1);
-            container.push(0, 1);
             container.push(0, 5);
             container.push(0, 2);
         }
@@ -536,7 +537,7 @@ fn skip_field_joc_frame_single(emdf: &[u8], convsync: bool) -> Vec<u8> {
 
     bits.bytes(size)
 }
-fn push_element(bits: &mut Vec<bool>, id: u8, size_bytes: u8, content: &[bool]) {
+pub fn push_element(bits: &mut Vec<bool>, id: u8, size_bytes: u8, content: &[bool]) {
     push(bits, u64::from(id), 4);
     push(bits, u64::from(size_bytes - 1), 4);
     push(bits, 0, 1); // variable_bits_max continuation false

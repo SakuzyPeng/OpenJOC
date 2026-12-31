@@ -26,8 +26,14 @@ pub struct InspectionAccumulator {
     validation_au: [Option<u64>; 2],
     validation_failed_au: [Option<u64>; 2],
     deviation_seen: BTreeSet<(usize, u64, String, String, String)>,
-    pending_objects: Vec<(OamdPayload, Option<u16>)>,
+    pending_objects: Vec<PendingObjects>,
     emdf_timing: EmdfTimingState,
+}
+
+struct PendingObjects {
+    payload: OamdPayload,
+    sample_offset: Option<u16>,
+    slice_offset: u16,
 }
 
 struct SceneEvent {
@@ -259,6 +265,7 @@ impl InspectionAccumulator {
         let mut addbsi = false;
         let mut parsed_header = None;
         let mut programme_id = 0;
+        let (mut slice_offset, mut next_slice) = (0, 0);
         for entry in frames {
             let Some(frame) = entry
                 .offset
@@ -273,6 +280,14 @@ impl InspectionAccumulator {
             };
             if entry.header.stream_type != StreamType::Dependent {
                 programme_id = entry.header.substream_id;
+                // A dependent component shares its independent syncframe's clock.
+                // Only validated short-AU groupings have multiple primary time slices.
+                if programme_id == 0 && unit.is_some() {
+                    slice_offset = next_slice;
+                    next_slice += entry.header.samples;
+                } else {
+                    slice_offset = 0;
+                }
             }
             let name = if entry.header.stream_type == StreamType::Dependent && programme_id != 0 {
                 format!("I{programme_id}/{}", owner(entry.header))
@@ -331,9 +346,7 @@ impl InspectionAccumulator {
                         &mut payloads_in_au,
                         &mut detail,
                         &mut parsed_header,
-                        start_sample,
-                        timestamp,
-                        entry.header.sample_rate,
+                        slice_offset,
                     );
                 }
                 Ok(None) => self.report.carriage.aux_absent += 1,
@@ -350,9 +363,7 @@ impl InspectionAccumulator {
                     &mut payloads_in_au,
                     &mut detail,
                     &mut parsed_header,
-                    start_sample,
-                    timestamp,
-                    entry.header.sample_rate,
+                    slice_offset,
                 );
             }
             match inspection.traversal {
@@ -448,6 +459,7 @@ impl InspectionAccumulator {
             }
             self.report.eac3.programme_interval_count += 1;
             self.report.eac3.total_samples += u64::from(unit.samples);
+            self.flush_events(self.report.eac3.total_samples);
             self.report.eac3.duration_seconds +=
                 f64::from(unit.samples) / f64::from(unit.sample_rate);
             if self.report.eac3.dependent_ids_sequential.is_none() {
@@ -621,9 +633,7 @@ impl InspectionAccumulator {
         seen: &mut BTreeSet<u64>,
         detail: &mut AuDetail,
         header: &mut Option<(openjoc_joc::JocHeader, u16)>,
-        sample: u64,
-        seconds: f64,
-        rate: u32,
+        slice_offset: u16,
     ) {
         let aux = location == "frame_end_auxdatae";
         match classification {
@@ -649,16 +659,7 @@ impl InspectionAccumulator {
                     },
                     au,
                 );
-                self.emdf(
-                    &parsed.container,
-                    owner,
-                    seen,
-                    detail,
-                    header,
-                    sample,
-                    seconds,
-                    rate,
-                );
+                self.emdf(&parsed.container, owner, seen, detail, header, slice_offset);
             }
             other => {
                 if aux {
@@ -678,7 +679,6 @@ impl InspectionAccumulator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emdf(
         &mut self,
         container: &EmdfContainer,
@@ -686,9 +686,7 @@ impl InspectionAccumulator {
         seen: &mut BTreeSet<u64>,
         detail: &mut AuDetail,
         header: &mut Option<(openjoc_joc::JocHeader, u16)>,
-        _sample: u64,
-        _seconds: f64,
-        _rate: u32,
+        slice_offset: u16,
     ) {
         let au = self.next_au_index();
         if container.payloads.iter().any(|p| p.id == 14) {
@@ -819,7 +817,11 @@ impl InspectionAccumulator {
                             }
                         }
 
-                        self.pending_objects.push((payload, p.config.sample_offset));
+                        self.pending_objects.push(PendingObjects {
+                            payload,
+                            sample_offset: p.config.sample_offset,
+                            slice_offset,
+                        });
                     }
                     Err(error) => self.issue("MALFORMED_OAMD_METADATA", error.to_string()),
                 }
@@ -904,22 +906,31 @@ impl InspectionAccumulator {
         let au = self.next_au_index();
         let pending = std::mem::take(&mut self.pending_objects);
         let previous = std::mem::take(&mut self.emdf_timing);
-        for (mut payload, offset) in pending {
+        for PendingObjects {
+            mut payload,
+            sample_offset,
+            slice_offset,
+        } in pending
+        {
             if let Some((header, sequence)) = joc {
-                let timing = if offset.is_some() && !header.supports_offset_oamd(rate, 1536) {
-                    Err(openjoc_oamd::OamdError::UnsupportedEmdfTiming)
-                } else {
-                    previous.align(&mut payload, offset, *sequence)
+                // Decoder admission projects offset-bearing updates onto audio frames.
+                // Keep the original blocks and announcing AU for source diagnostics.
+                let timing = match sample_offset {
+                    Some(_) if !header.supports_offset_oamd(rate, 1536) => {
+                        Err(openjoc_oamd::OamdError::UnsupportedEmdfTiming)
+                    }
+                    Some(_) => previous.align(&mut payload.clone(), sample_offset, *sequence),
+                    None => previous.align(&mut payload, None, *sequence),
                 };
                 match timing {
                     Ok(next) => self.emdf_timing = next,
                     Err(error) => {
                         self.issue("UNSUPPORTED_OAMD_TIMING", error.to_string());
                         valid = false;
-                        continue;
                     }
                 }
             }
+            let source_offset = slice_offset + sample_offset.unwrap_or(0);
             for element in payload.elements {
                 let objects = match element.element {
                     OamdElement::Objects(objects) => objects,
@@ -937,11 +948,12 @@ impl InspectionAccumulator {
                 let classes = &payload.object_classes;
                 for (index, updates) in objects.objects.into_iter().enumerate() {
                     for (block, update) in updates.into_iter().enumerate() {
-                        let offset = objects
+                        let local_offset = objects
                             .timing
                             .blocks
                             .get(block)
                             .map_or(0, |v| v.start_sample);
+                        let offset = source_offset + local_offset;
                         // Keep events beyond the interval for chronological merging with the next AU.
                         let when = ChangeLocation {
                             au,
@@ -960,7 +972,6 @@ impl InspectionAccumulator {
                 }
             }
         }
-        self.flush_events(sample + 1536);
         valid
     }
 
