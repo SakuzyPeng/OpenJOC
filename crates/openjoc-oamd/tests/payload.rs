@@ -750,7 +750,7 @@ fn explicit_offset_carries_resolved_updates_once_across_a_sequence_wrap() {
         let OamdElement::Objects(element) = &fresh.elements[0].element else {
             unreachable!()
         };
-        assert!(element.timing.blocks.is_empty());
+        assert_eq!(element.timing.blocks, []);
         assert!(element.objects.iter().all(Vec::is_empty));
     }
 }
